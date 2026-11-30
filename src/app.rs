@@ -417,6 +417,57 @@ impl Console {
     }
 }
 
+/// Todos los resultados como texto: cada sentencia con su tabla alineada
+/// (columnas al ancho del valor más largo, NULL visible) y al final los mensajes.
+fn results_text(tabs: &[ResultTab], log: &[(bool, String)]) -> String {
+    use std::fmt::Write;
+    let width = |s: &str| s.chars().count();
+    let flat = |s: &str| s.replace(['\r', '\n', '\t'], " ");
+    let mut out = String::new();
+    for (n, t) in tabs.iter().enumerate() {
+        let _ = writeln!(out, "-- [{}] {}", n + 1, if t.sql.is_empty() { t.title.as_str() } else { t.sql.trim() }.replace('\n', "\n-- "));
+        if !t.info.is_empty() {
+            let _ = writeln!(out, "-- {}", t.info);
+        }
+        if let Some(text) = &t.text {
+            let _ = writeln!(out, "{}", text.trim_end());
+        } else if !t.cols.is_empty() {
+            let cells: Vec<Vec<String>> = t.rows.iter().map(|r| r.iter().map(|c| c.as_deref().map_or("NULL".to_owned(), flat)).collect()).collect();
+            let mut w: Vec<usize> = t.cols.iter().map(|(c, _)| width(c)).collect();
+            for r in &cells {
+                for (i, c) in r.iter().enumerate().take(w.len()) {
+                    w[i] = w[i].max(width(c));
+                }
+            }
+            let line = |vals: &mut dyn Iterator<Item = &str>| -> String {
+                let mut l = String::new();
+                for (i, v) in vals.enumerate() {
+                    if i > 0 {
+                        l.push_str(" | ");
+                    }
+                    l.push_str(v);
+                    l.extend(std::iter::repeat_n(' ', w.get(i).copied().unwrap_or(0).saturating_sub(width(v))));
+                }
+                l.trim_end().to_owned()
+            };
+            let _ = writeln!(out, "{}", line(&mut t.cols.iter().map(|(c, _)| c.as_str())));
+            let _ = writeln!(out, "{}", w.iter().map(|&n| "-".repeat(n)).collect::<Vec<_>>().join("-+-"));
+            for r in &cells {
+                let _ = writeln!(out, "{}", line(&mut r.iter().map(String::as_str)));
+            }
+            let _ = writeln!(out, "({} {})", t.rows.len(), if t.rows.len() == 1 { t!("fila") } else { t!("filas") });
+        }
+        out.push('\n');
+    }
+    if !log.is_empty() {
+        let _ = writeln!(out, "-- {}", t!("Mensajes"));
+        for (_, l) in log {
+            let _ = writeln!(out, "{l}");
+        }
+    }
+    out
+}
+
 /// Título corto de una sentencia para su pestaña.
 fn short_title(sql: &str) -> String {
     let one: String = crate::sql::strip_leading_comments(sql).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -486,6 +537,8 @@ enum Picked {
     Jar(Vec<std::path::PathBuf>),
     /// Archivo de base (SQLite/H2) para el campo «Archivo».
     DbFile(std::path::PathBuf),
+    /// «Guardar todo…»: todos los resultados en un archivo de texto.
+    AllResults(std::path::PathBuf),
 }
 
 /// Ventana «Exportar».
@@ -2104,6 +2157,13 @@ impl App {
                         d.path = f.display().to_string();
                     }
                 }
+                Picked::AllResults(f) => {
+                    let text = results_text(&self.console.tabs, &self.console.log);
+                    self.status = match std::fs::write(&f, text) {
+                        Ok(()) => tf!("✔ Resultados guardados en {ruta}", ruta = f.display().to_string()),
+                        Err(e) => tf!("✖ No se pudo guardar {ruta}: {e}", ruta = f.display().to_string(), e = e.to_string()),
+                    };
+                }
                 Picked::ImportPath(f) => {
                     if let Some(d) = &mut self.import_dialog {
                         d.path = f.display().to_string();
@@ -2982,6 +3042,26 @@ impl App {
                 ui.label(msg);
             } else {
                 ui.weak(&self.console.info);
+            }
+            let has_results = self.console.tabs.iter().any(|t| t.text.is_none()) || !self.console.log.is_empty();
+            if self.console.running.is_none() && has_results {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(IconButton::new(Icon::Save, Tone::File).label(t!("Guardar todo…")).small())
+                        .on_hover_text(t!("Guardar en un archivo de texto todos los resultados y los mensajes de la última ejecución"))
+                        .clicked()
+                    {
+                        let tx = self.dialog.0.clone();
+                        let ctx2 = ui.ctx().clone();
+                        let name = format!("resultados-{}.txt", crate::store::slug(self.console.session.as_ref().map_or("consola", |(_, c)| c.as_str())));
+                        std::thread::spawn(move || {
+                            if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("Texto", &["txt"]).save_file() {
+                                let _ = tx.send(Picked::AllResults(f));
+                                ctx2.request_repaint();
+                            }
+                        });
+                    }
+                });
             }
         });
         let mut close = None;
@@ -4703,6 +4783,26 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guardar_todo_en_texto() {
+        let cell = |v: Option<&str>| v.map(|x| x.into());
+        let tabs = vec![
+            ResultTab {
+                title: "select".into(),
+                sql: "select id, nombre from t".into(),
+                cols: vec![("ID".into(), "INT".into()), ("NOMBRE".into(), "VARCHAR".into())],
+                rows: vec![vec![cell(Some("1")), cell(Some("Ana\nMaría"))].into(), vec![cell(Some("22")), cell(None)].into()],
+                info: "2 filas".into(),
+                ..Default::default()
+            },
+            ResultTab { title: "DDL".into(), text: Some("CREATE TABLE t (id INT)".into()), ..Default::default() },
+        ];
+        let out = super::results_text(&tabs, &[(true, "✔ update — 3 filas".into())]);
+        assert!(out.contains("-- [1] select id, nombre from t\n-- 2 filas\nID | NOMBRE\n---+----------\n1  | Ana María\n22 | NULL\n(2 "), "{out}");
+        assert!(out.contains("-- [2] DDL\nCREATE TABLE t (id INT)\n"), "{out}");
+        assert!(out.ends_with("✔ update — 3 filas\n"), "{out}");
+    }
+
     use super::*;
 
     #[test]

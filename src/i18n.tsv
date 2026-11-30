@@ -435,3 +435,10 @@ Ver detalle	Show details	Voir le détail
 Copiar detalle	Copy details	Copier le détail
 Copia el registro para pegarlo en un reporte	Copies the log to paste into a report	Copie le journal pour le coller dans un rapport
 Sin registro.	No log.	Aucun journal.
+Guardar todo…	Save all…	Tout enregistrer…
+Guardar en un archivo de texto todos los resultados y los mensajes de la última ejecución	Save all the results and messages of the last run to a text file	Enregistrer dans un fichier texte tous les résultats et messages de la dernière exécution
+✔ Resultados guardados en {ruta}	✔ Results saved to {ruta}	✔ Résultats enregistrés dans {ruta}
+✖ No se pudo guardar {ruta}: {e}	✖ Could not save {ruta}: {e}	✖ Impossible d’enregistrer {ruta} : {e}
+fila	row	ligne
+filas	rows	lignes
+Mensajes	Messages	Messages
