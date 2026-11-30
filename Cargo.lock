@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "conector"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "argon2",
  "base64",
