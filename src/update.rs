@@ -164,8 +164,7 @@ impl Updater {
         let (stage, installer) = (u.stage.clone(), u.installer.clone());
         std::thread::spawn(move || {
             let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
-            // curl (o PowerShell en un Windows sin curl), como las descargas de Java y drivers.
-            let out = crate::javadl::get_text(&url, Some("application/vnd.github+json"));
+            let out = crate::descarga::texto(&url, Some("application/vnd.github+json"));
             let new = match out {
                 Ok(o) => match parse_release(&o) {
                     Some((tag, setup)) => {
@@ -195,14 +194,28 @@ impl Updater {
                     None => Stage::Failed(t!("no hay instalador publicado").into()),
                     Some(url) => {
                         let target = std::env::temp_dir().join("conector-setup.exe");
-                        log.lock().unwrap().push(format!("curl {url}"));
+                        log.lock().unwrap().push(format!("GET {url}"));
                         ctx.request_repaint();
-                        match crate::javadl::download(&url, &target, None) {
-                            Ok(()) if target.is_file() => {
+                        let mut paso = -1i64;
+                        let r = crate::descarga::a_archivo(&url, &target, &mut |hechos, total| {
+                            // Una línea de porcentaje que se reemplaza (como la barra de curl).
+                            let Some(linea) = crate::descarga::linea_avance(hechos, total) else { return };
+                            let p = (hechos * 200 / total.unwrap_or(1).max(1)) as i64;
+                            if p != paso {
+                                paso = p;
+                                let mut l = log.lock().unwrap();
+                                if l.last().is_some_and(|x| x.ends_with('%')) {
+                                    l.pop();
+                                }
+                                l.push(linea);
+                                ctx.request_repaint();
+                            }
+                        });
+                        match r {
+                            Ok(()) => {
                                 log.lock().unwrap().push(format!("==> {}", target.display()));
                                 Stage::Done(target)
                             }
-                            Ok(()) => Stage::Failed(tf!("no se pudo descargar: {e}", e = target.display().to_string())),
                             Err(e) => Stage::Failed(tf!("no se pudo descargar: {e}", e = e)),
                         }
                     }

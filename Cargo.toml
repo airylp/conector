@@ -5,6 +5,8 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+# Descargas propias (comun/descarga.rs): rustls + certificados del sistema, sin gzip.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 argon2 = "0.6.0"
 base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"

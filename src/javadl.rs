@@ -1,9 +1,8 @@
 //! Descargas: Java portátil (JRE de Eclipse Temurin, API de Adoptium) en
 //! `<config>/java/` y drivers JDBC desde Maven Central en `<catálogo>/drivers/`.
-//! Usa `curl` y `tar` del sistema (Windows 10 1803+ los trae en System32) como
-//! buscador: nada de TLS en el binario. En Windows sin ellos (versiones viejas,
-//! Server, PATH recortado) se descarga con PowerShell (`Invoke-WebRequest`) y se
-//! descomprime con `Expand-Archive`.
+//! Descarga con `crate::descarga` (HTTPS propio, sin curl). Descomprime con el
+//! `tar` del sistema (Windows 10 1803+ lo trae en System32); en un Windows sin
+//! él, con `Expand-Archive` de PowerShell.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,36 +62,6 @@ fn powershell(script: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Result<(), Str
     run(&mut c)
 }
 
-/// Descarga `url` a `path` con curl (o PowerShell en Windows si no hay curl).
-pub fn download(url: &str, path: &Path, accept: Option<&str>) -> Result<(), String> {
-    let mut c = system_tool("curl");
-    c.args(["-fsSL", "--retry", "2"]);
-    if let Some(a) = accept {
-        c.arg("-H").arg(format!("Accept: {a}"));
-    }
-    c.arg("-o").arg(path).arg(url);
-    match run(&mut c) {
-        #[cfg(windows)]
-        Err(e) if e.starts_with(NOT_FOUND) => powershell(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $h = @{}; if ($env:CONECTOR_ACCEPT) { $h['Accept'] = $env:CONECTOR_ACCEPT }; \
-             Invoke-WebRequest -UseBasicParsing -Headers $h -Uri $env:CONECTOR_URL -OutFile $env:CONECTOR_DEST",
-            &[("CONECTOR_URL", url.as_ref()), ("CONECTOR_DEST", path.as_os_str()), ("CONECTOR_ACCEPT", accept.unwrap_or("").as_ref())],
-        ),
-        r => r,
-    }
-}
-
-/// Texto de `url` (a través de un temporal, igual con curl que con PowerShell).
-pub fn get_text(url: &str, accept: Option<&str>) -> Result<String, String> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    let tmp = std::env::temp_dir().join(format!("conector-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let r = download(url, &tmp, accept).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
-    let _ = std::fs::remove_file(&tmp);
-    r.map(|b| String::from_utf8_lossy(&b).into_owned())
-}
-
 /// Descomprime `archive` en `dir` con tar (o Expand-Archive en Windows si no hay tar).
 fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
     match run(system_tool("tar").arg("-xf").arg(archive).arg("-C").arg(dir)) {
@@ -107,19 +76,11 @@ fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
 
 /// Descarga `url` a `dest` (vía temporal: nunca deja un archivo a medias).
 pub fn fetch(url: &str, dest: &Path) -> Result<(), String> {
-    let tmp = dest.with_extension("descargando");
-    let r = download(url, &tmp, None);
-    match r.and_then(|_| std::fs::rename(&tmp, dest).map_err(|e| e.to_string())) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("no se pudo descargar {url}: {e}"))
-        }
-    }
+    crate::descarga::a_archivo(url, dest, &mut |_, _| {}).map_err(|e| format!("no se pudo descargar {url}: {e}"))
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
-    get_text(url, None).map_err(|e| format!("no se pudo leer {url}: {e}"))
+    crate::descarga::texto(url, None).map_err(|e| format!("no se pudo leer {url}: {e}"))
 }
 
 fn spawn(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, job: impl FnOnce(&dyn Fn(String)) -> Result<String, String> + Send + 'static) {
@@ -277,22 +238,6 @@ pub fn download_driver(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, templa
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn descarga_y_texto_locales() {
-        let dir = std::env::temp_dir().join(format!("conector-dl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("origen.txt");
-        std::fs::write(&src, "hola ñ").unwrap();
-        let url = format!("file://{}", src.display());
-        assert_eq!(super::get_text(&url, Some("text/plain")).unwrap(), "hola ñ");
-        let dest = dir.join("copia.txt");
-        super::fetch(&url, &dest).unwrap();
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hola ñ");
-        assert!(super::fetch(&format!("file://{}/no-existe", dir.display()), &dir.join("x")).is_err());
-        assert!(!dir.join("x.descargando").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     use super::*;
 
     fn wait(st: &Shared) -> State {

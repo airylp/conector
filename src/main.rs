@@ -6,6 +6,7 @@ mod i18n;
 mod app;
 mod bridge;
 mod crypto;
+mod descarga;
 mod estilo;
 mod export;
 mod icon;
