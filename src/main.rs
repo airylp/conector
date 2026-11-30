@@ -12,6 +12,7 @@ mod export;
 mod icon;
 mod icons;
 mod javadl;
+mod javas;
 #[cfg(target_os = "macos")]
 mod macmenu;
 mod proto;

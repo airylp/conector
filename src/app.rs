@@ -537,6 +537,8 @@ enum Picked {
     Jar(Vec<std::path::PathBuf>),
     /// Archivo de base (SQLite/H2) para el campo «Archivo».
     DbFile(std::path::PathBuf),
+    /// Ajustes → Java → «Elegir…».
+    JavaHome(std::path::PathBuf),
     /// «Guardar todo…»: todos los resultados en un archivo de texto.
     AllResults(std::path::PathBuf),
 }
@@ -605,6 +607,9 @@ struct PassEdit {
 }
 
 pub struct App {
+    /// Java instalados (Ajustes → Java), buscados en un hilo al abrir Ajustes.
+    javas: Arc<Mutex<Option<Vec<crate::javas::Found>>>>,
+    javas_started: bool,
     settings: Settings,
     catalog: Catalog,
     secrets: Secrets,
@@ -744,6 +749,8 @@ impl App {
             vars_applied: String::new(),
             confirm_delete: false,
             dialog: std::sync::mpsc::channel(),
+            javas: Default::default(),
+            javas_started: false,
             java_dl: None,
             driver_dl: None,
             server: None,
@@ -2157,6 +2164,14 @@ impl App {
                         d.path = f.display().to_string();
                     }
                 }
+                Picked::JavaHome(p) => match crate::javas::home_of(&p) {
+                    Some(h) => {
+                        let j = crate::javas::describe(&h, "");
+                        self.settings_edit.java = h.display().to_string();
+                        self.status = tf!("✔ Java elegido: {java}", java = j.label());
+                    }
+                    None => self.status = tf!("✖ En {ruta} no hay un Java (falta bin\\java).", ruta = p.display().to_string()),
+                },
                 Picked::AllResults(f) => {
                     let text = results_text(&self.console.tabs, &self.console.log);
                     self.status = match std::fs::write(&f, text) {
@@ -3427,6 +3442,18 @@ impl App {
         }
     }
 
+    /// Busca los Java del equipo en un hilo (puede tardar con discos de red).
+    fn start_javas_scan(&mut self, ctx: &Context) {
+        self.javas_started = true;
+        *self.javas.lock().unwrap() = None;
+        let (out, ctx) = (self.javas.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let v = crate::javas::find();
+            *out.lock().unwrap() = Some(v);
+            ctx.request_repaint();
+        });
+    }
+
     fn settings_window(&mut self, ctx: &Context) {
         let mut open = self.show_settings;
         let mut pick = false;
@@ -3435,6 +3462,11 @@ impl App {
         let mut open_drivers = false;
         let mut rename_all = false;
         let mut want_java = false;
+        let mut pick_java = false;
+        let mut rescan_javas = false;
+        if !self.javas_started || rescan_javas {
+            self.start_javas_scan(ctx);
+        }
         let java_dl = self.java_dl.as_ref().map(|s| s.lock().unwrap().clone());
         let drivers = self.catalog.dir.join("drivers");
         let label = crate::update::version_label();
@@ -3494,13 +3526,62 @@ impl App {
                     });
                     ui.end_row();
                     ui.strong("Java");
-                    ui.add(TextEdit::singleline(&mut s.java).hint_text(t!("vacío = portátil, JAVA_HOME o el del PATH")).desired_width(320.0));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(TextEdit::singleline(&mut s.java).hint_text(t!("vacío = portátil, JAVA_HOME o el del PATH")).desired_width(320.0));
+                            if ui.button(t!("Elegir…")).on_hover_text(t!("Elegir la carpeta de un JDK o JRE, esté donde esté (o su java.exe)")).clicked() {
+                                pick_java = true;
+                            }
+                        });
+                        // Java encontrados en el equipo: uno con un clic.
+                        let found = self.javas.lock().unwrap().clone();
+                        let current = bridge::java_path(&s.java);
+                        let current = std::fs::canonicalize(&current).unwrap_or(current);
+                        let selected_text = found
+                            .as_ref()
+                            .and_then(|v| v.iter().find(|j| std::fs::canonicalize(j.home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" })).ok().as_ref() == Some(&current)))
+                            .map(|j| j.label())
+                            .unwrap_or_else(|| t!("Instalados en este equipo…").to_owned());
+                        ui.horizontal(|ui| {
+                            match &found {
+                                None => {
+                                    ui.spinner();
+                                    ui.weak(t!("Buscando Java instalados…"));
+                                }
+                                Some(list) if list.is_empty() => {
+                                    ui.weak(t!("No se encontró ningún Java instalado: usa «Elegir…» o descarga el portátil."));
+                                }
+                                Some(list) => {
+                                    eframe::egui::ComboBox::from_id_salt("javas").selected_text(selected_text).width(320.0).show_ui(ui, |ui| {
+                                        for j in list {
+                                            let r = ui.selectable_label(false, j.label()).on_hover_text(j.home.display().to_string());
+                                            if r.clicked() {
+                                                s.java = j.home.display().to_string();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.selectable_label(false, t!("Automático (portátil, JAVA_HOME o PATH)")).clicked() {
+                                            s.java.clear();
+                                        }
+                                    });
+                                }
+                            }
+                            if found.is_some() && ui.small_button("⟳").on_hover_text(t!("Volver a buscar")).clicked() {
+                                rescan_javas = true;
+                            }
+                        });
+                    });
                     ui.end_row();
                     ui.strong(t!("Opciones JVM"));
                     ui.add(TextEdit::singleline(&mut s.jvm).hint_text("-Xmx384m").desired_width(320.0));
                     ui.end_row();
                 });
-                ui.weak(tf!("Java usado: {ruta}", ruta = bridge::java_path(&s.java).display()));
+                let used = bridge::java_path(&s.java);
+                if !s.java.trim().is_empty() && !used.is_file() {
+                    ui.colored_label(RED, tf!("✖ No existe: {ruta}", ruta = used.display().to_string()));
+                } else {
+                    ui.weak(tf!("Java usado: {ruta}", ruta = used.display()));
+                }
                 // Java portátil: siempre se puede descargar (o renovar) desde aquí.
                 ui.horizontal(|ui| {
                     match &java_dl {
@@ -3648,6 +3729,24 @@ impl App {
         }
         if rename_all {
             self.rename_all_files();
+        }
+        if rescan_javas {
+            self.start_javas_scan(ctx);
+        }
+        if pick_java {
+            let tx = self.dialog.0.clone();
+            let ctx2 = ctx.clone();
+            let start = crate::javas::home_of(&bridge::java_path(&self.settings_edit.java)).and_then(|h| h.parent().map(|p| p.to_path_buf()));
+            std::thread::spawn(move || {
+                let mut d = rfd::FileDialog::new().set_title(t!("Carpeta del JDK o JRE"));
+                if let Some(s) = start {
+                    d = d.set_directory(s);
+                }
+                if let Some(p) = d.pick_folder() {
+                    let _ = tx.send(Picked::JavaHome(p));
+                    ctx2.request_repaint();
+                }
+            });
         }
         if want_java {
             self.download_java(ctx);

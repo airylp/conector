@@ -312,8 +312,15 @@ pub fn conn_fields(c: &crate::store::Conn, password: &str, catalog: &Path) -> Re
 /// Ejecutable de Java: ajuste → Java portátil descargado → `JAVA_HOME` → PATH.
 pub fn java_path(setting: &str) -> PathBuf {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
-    if !setting.trim().is_empty() {
-        let p = PathBuf::from(setting.trim());
+    // «Copiar como ruta» del Explorador la pone entre comillas.
+    let setting = setting.trim();
+    let setting = setting.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(setting);
+    if !setting.is_empty() {
+        let p = PathBuf::from(setting);
+        // Carpeta del Java, su bin, el ejecutable o …/Contents/Home (macOS).
+        if let Some(h) = crate::javas::home_of(&p) {
+            return h.join("bin").join(exe);
+        }
         return if p.is_dir() { p.join("bin").join(exe) } else { p };
     }
     if let Some(p) = crate::javadl::installed() {

@@ -447,3 +447,13 @@ Mensajes	Messages	Messages
 El jar trae {clase}; se mantiene la clase escrita ({escrita}).	The jar has {clase}; keeping the class you typed ({escrita}).	Le jar contient {clase} ; la classe saisie est conservée ({escrita}).
 Sin internet: copia el jar del driver a este equipo y elígelo con «Añadir…»; se lee su clase sola.	No internet: copy the driver jar to this computer and pick it with “Add…”; its class is read automatically.	Sans internet : copiez le jar du pilote sur cet ordinateur et choisissez-le avec « Ajouter… » ; sa classe est lue automatiquement.
 Añadir jar del disco…	Add jar from disk…	Ajouter un jar du disque…
+Elegir la carpeta de un JDK o JRE, esté donde esté (o su java.exe)	Pick the folder of a JDK or JRE, wherever it is (or its java.exe)	Choisir le dossier d’un JDK ou JRE, où qu’il soit (ou son java.exe)
+Instalados en este equipo…	Installed on this computer…	Installés sur cet ordinateur…
+Buscando Java instalados…	Looking for installed Java…	Recherche des Java installés…
+No se encontró ningún Java instalado: usa «Elegir…» o descarga el portátil.	No installed Java found: use “Choose…” or download the portable one.	Aucun Java installé trouvé : utilisez « Choisir… » ou téléchargez le portable.
+Automático (portátil, JAVA_HOME o PATH)	Automatic (portable, JAVA_HOME or PATH)	Automatique (portable, JAVA_HOME ou PATH)
+Volver a buscar	Search again	Rechercher à nouveau
+Carpeta del JDK o JRE	JDK or JRE folder	Dossier du JDK ou JRE
+✔ Java elegido: {java}	✔ Java chosen: {java}	✔ Java choisi : {java}
+✖ En {ruta} no hay un Java (falta bin\\java).	✖ There is no Java in {ruta} (bin\\java is missing).	✖ Pas de Java dans {ruta} (bin\\java manque).
+✖ No existe: {ruta}	✖ Does not exist: {ruta}	✖ N’existe pas : {ruta}
