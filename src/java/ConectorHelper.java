@@ -133,12 +133,23 @@ public final class ConectorHelper {
         } else {
             // Sin clase: el primer driver de los jar (META-INF/services) que acepte la URL.
             Iterator<Driver> it = ServiceLoader.load(Driver.class, loader).iterator();
+            Throwable broken = null;
+            List<String> seen = new ArrayList<String>();
             for (int tries = 0; driver == null && tries < 64; tries++) {
                 try {
                     if (!it.hasNext()) break;
                     Driver d = it.next();
+                    seen.add(d.getClass().getName());
                     if (d.acceptsURL(url)) driver = d;
-                } catch (Throwable ignored) { } // un driver roto no impide probar los demás
+                } catch (Throwable e) { // un driver roto no impide probar los demás
+                    if (broken == null) broken = e;
+                }
+            }
+            if (driver == null && !jars.isEmpty()) {
+                // Sin esto DriverManager solo diría «No suitable driver found».
+                if (broken != null) throw new SQLException(describe(broken), "08001", broken);
+                if (seen.isEmpty()) throw new SQLException("los jar no declaran ningún driver JDBC (falta META-INF/services/java.sql.Driver): escribe la clase del driver. Jar: " + jars, "08001");
+                throw new SQLException("ningún driver de los jar acepta la URL «" + url + "» (revisa el prefijo jdbc:…). Drivers encontrados: " + seen, "08001");
             }
         }
         Connection c;
@@ -1050,7 +1061,18 @@ public final class ConectorHelper {
     }
 
     static String describe(Throwable e) {
-        if (e instanceof ClassNotFoundException) return "no se encuentra la clase del driver: " + e.getMessage() + " (¿falta el jar?)";
+        if (e instanceof ClassNotFoundException) return "no se encuentra la clase del driver: " + e.getMessage() + " (¿falta el jar o está mal escrita?)";
+        // Driver compilado para un Java más nuevo que el que corre el auxiliar.
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof UnsupportedClassVersionError) {
+                String m = String.valueOf(t.getMessage());
+                java.util.regex.Matcher v = java.util.regex.Pattern.compile("class file version (\\d+)").matcher(m);
+                String need = v.find() ? "Java " + (Integer.parseInt(v.group(1)) - 44) : "un Java más nuevo";
+                return "el driver necesita " + need + " o posterior y conector usa Java " + System.getProperty("java.version")
+                    + ": elige un Java más nuevo en Ajustes (o descárgalo desde ahí) o usa una versión del driver para tu Java";
+            }
+            if (t.getCause() == t) break;
+        }
         String m = e.getMessage();
         return m == null || m.isEmpty() ? e.getClass().getSimpleName() : m;
     }

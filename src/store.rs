@@ -209,6 +209,9 @@ pub fn expand(s: &str, vars: &BTreeMap<String, String>) -> Result<String, String
 
 /// `~/…` y rutas relativas al catálogo.
 pub fn resolve(catalog: &Path, p: &str) -> PathBuf {
+    // «Copiar como ruta» del Explorador de Windows la pone entre comillas.
+    let p = p.trim();
+    let p = p.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(p);
     if let Some(rest) = p.strip_prefix("~/") {
         if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             return PathBuf::from(h).join(rest);
@@ -676,6 +679,13 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jar_entre_comillas() {
+        let cat = std::path::Path::new("/cat");
+        assert_eq!(super::resolve(cat, "\"/opt/x/ojdbc8.jar\""), std::path::PathBuf::from("/opt/x/ojdbc8.jar"));
+        assert_eq!(super::resolve(cat, "  drivers/a.jar "), std::path::PathBuf::from("/cat/drivers/a.jar"));
+    }
+
     use super::*;
 
     #[test]
