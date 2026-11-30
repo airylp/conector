@@ -145,7 +145,10 @@ public final class ConectorHelper {
                     if (broken == null) broken = e;
                 }
             }
-            if (driver == null && !jars.isEmpty()) {
+            if (driver == null && jars.isEmpty()) {
+                throw new SQLException("no hay ningún jar de driver: añádelo con «Añadir…» en «Jar del driver» o cópialo a la carpeta drivers del catálogo", "08001");
+            }
+            if (driver == null) {
                 // Sin esto DriverManager solo diría «No suitable driver found».
                 if (broken != null) throw new SQLException(describe(broken), "08001", broken);
                 if (seen.isEmpty()) throw new SQLException("los jar no declaran ningún driver JDBC (falta META-INF/services/java.sql.Driver): escribe la clase del driver. Jar: " + jars, "08001");

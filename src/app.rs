@@ -4027,6 +4027,10 @@ impl App {
             if std::env::var_os("CONECTOR_PROBAR").is_some() {
                 self.test();
             }
+            // Pruebas: CONECTOR_JAR=ruta hace lo mismo que elegir ese jar con «Añadir…».
+            if let Ok(j) = std::env::var("CONECTOR_JAR") {
+                let _ = self.dialog.0.send(Picked::Jar(vec![j.into()]));
+            }
             if let Ok(sql) = std::env::var("CONECTOR_SQL") {
                 self.console.sql = sql;
                 self.run_sql(true);
