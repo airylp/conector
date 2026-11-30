@@ -236,8 +236,106 @@ pub fn download_driver(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, templa
     });
 }
 
+/// Clases de driver JDBC conocidas, por si el jar no las declara en
+/// META-INF/services (drivers antiguos).
+const KNOWN_DRIVERS: &[&str] = &[
+    "oracle.jdbc.OracleDriver",
+    "oracle.jdbc.driver.OracleDriver",
+    "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+    "net.sourceforge.jtds.jdbc.Driver",
+    "com.ibm.db2.jcc.DB2Driver",
+    "com.ibm.as400.access.AS400JDBCDriver",
+    "com.mysql.cj.jdbc.Driver",
+    "com.mysql.jdbc.Driver",
+    "org.mariadb.jdbc.Driver",
+    "org.postgresql.Driver",
+    "org.h2.Driver",
+    "org.sqlite.JDBC",
+    "org.hsqldb.jdbc.JDBCDriver",
+    "org.hsqldb.jdbcDriver",
+    "org.apache.derby.jdbc.ClientDriver",
+    "org.apache.derby.jdbc.EmbeddedDriver",
+    "org.firebirdsql.jdbc.FBDriver",
+    "com.sybase.jdbc4.jdbc.SybDriver",
+    "com.sybase.jdbc3.jdbc.SybDriver",
+    "com.informix.jdbc.IfxDriver",
+    "com.teradata.jdbc.TeraDriver",
+    "com.sap.db.jdbc.Driver",
+    "com.snowflake.client.jdbc.SnowflakeDriver",
+    "com.amazon.redshift.jdbc.Driver",
+    "com.clickhouse.jdbc.ClickHouseDriver",
+    "com.ibm.db2.jdbc.app.DB2Driver",
+];
+
+/// Clases de driver JDBC que trae un jar: las de `META-INF/services/java.sql.Driver`
+/// y, si no hay, las conocidas que estén dentro. Sin Java ni red: lee el zip.
+pub fn driver_classes(jar: &Path) -> Result<Vec<String>, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(jar).map_err(|e| format!("{}: {e}", jar.display()))?;
+    let mut z = zip::ZipArchive::new(f).map_err(|e| format!("{}: no es un jar válido ({e})", jar.display()))?;
+    let mut out = Vec::new();
+    if let Ok(mut e) = z.by_name("META-INF/services/java.sql.Driver") {
+        let mut s = String::new();
+        let _ = e.read_to_string(&mut s);
+        for l in s.lines() {
+            let l = l.split('#').next().unwrap_or("").trim();
+            if !l.is_empty() && !out.iter().any(|x| x == l) {
+                out.push(l.to_owned());
+            }
+        }
+    }
+    if out.is_empty() {
+        let names: std::collections::HashSet<String> = z.file_names().filter_map(|n| n.ok().map(|n| n.into_owned())).collect();
+        for k in KNOWN_DRIVERS {
+            if names.contains(&format!("{}.class", k.replace('.', "/"))) {
+                out.push((*k).to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// De varias clases, la que mejor encaja con la URL (`jdbc:oracle:` → oracle…).
+pub fn best_driver(classes: &[String], url: &str) -> Option<String> {
+    let kind = url.strip_prefix("jdbc:").and_then(|r| r.split(':').next()).unwrap_or("").to_lowercase();
+    let hint = match kind.as_str() {
+        "sqlserver" => "sqlserver",
+        "jtds" => "jtds",
+        "db2" => "db2",
+        "as400" => "as400",
+        "" => "",
+        k => k,
+    };
+    classes
+        .iter()
+        .find(|c| !hint.is_empty() && c.to_lowercase().contains(hint))
+        .or_else(|| classes.first())
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clase_del_jar() {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("entorno/drivers");
+        let Some(h2) = std::fs::read_dir(&d).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains("h2-")) else { return };
+        assert_eq!(super::driver_classes(&h2).unwrap(), vec!["org.h2.Driver".to_string()]);
+        // Jar sin META-INF/services: se busca entre las conocidas.
+        let tmp = std::env::temp_dir().join(format!("viejo-{}.jar", std::process::id()));
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&tmp).unwrap());
+            w.start_file("oracle/jdbc/OracleDriver.class", zip::write::SimpleFileOptions::default()).unwrap();
+            w.finish().unwrap();
+        }
+        let c = super::driver_classes(&tmp).unwrap();
+        assert_eq!(c, vec!["oracle.jdbc.OracleDriver".to_string()]);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(super::driver_classes(&d.join("no-existe.jar")).is_err());
+        let v = vec!["org.h2.Driver".to_string(), "org.postgresql.Driver".to_string()];
+        assert_eq!(super::best_driver(&v, "jdbc:postgresql://x/y").as_deref(), Some("org.postgresql.Driver"));
+        assert_eq!(super::best_driver(&v, "jdbc:oracle:thin:@x").as_deref(), Some("org.h2.Driver"));
+    }
+
     use super::*;
 
     fn wait(st: &Shared) -> State {

@@ -442,3 +442,8 @@ Guardar en un archivo de texto todos los resultados y los mensajes de la última
 fila	row	ligne
 filas	rows	lignes
 Mensajes	Messages	Messages
+⚠ {archivo} no trae ningún driver JDBC conocido: escribe su clase a mano.	⚠ {archivo} has no known JDBC driver: type its class by hand.	⚠ {archivo} ne contient aucun pilote JDBC connu : saisissez sa classe à la main.
+✔ Driver del jar: {clase}	✔ Driver from the jar: {clase}	✔ Pilote du jar : {clase}
+El jar trae {clase}; se mantiene la clase escrita ({escrita}).	The jar has {clase}; keeping the class you typed ({escrita}).	Le jar contient {clase} ; la classe saisie est conservée ({escrita}).
+Sin internet: copia el jar del driver a este equipo y elígelo con «Añadir…»; se lee su clase sola.	No internet: copy the driver jar to this computer and pick it with “Add…”; its class is read automatically.	Sans internet : copiez le jar du pilote sur cet ordinateur et choisissez-le avec « Ajouter… » ; sa classe est lue automatiquement.
+Añadir jar del disco…	Add jar from disk…	Ajouter un jar du disque…

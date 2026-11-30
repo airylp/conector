@@ -2186,13 +2186,31 @@ impl App {
                 }
                 Picked::Jar(files) => {
                     if let Some(f) = &mut self.form {
+                        // Qué driver trae cada jar (se lee el archivo: sin red ni Java).
+                        let mut found: Vec<String> = Vec::new();
+                        let mut problems: Vec<String> = Vec::new();
                         for file in files {
+                            match javadl::driver_classes(&file) {
+                                Ok(c) if c.is_empty() => problems.push(tf!("⚠ {archivo} no trae ningún driver JDBC conocido: escribe su clase a mano.", archivo = file.file_name().unwrap_or_default().to_string_lossy())),
+                                Ok(c) => found.extend(c),
+                                Err(e) => problems.push(format!("⚠ {e}")),
+                            }
                             let rel = file.strip_prefix(&self.catalog.dir).map(|r| r.to_path_buf()).unwrap_or(file);
                             if !f.jars.is_empty() && !f.jars.ends_with('\n') {
                                 f.jars.push('\n');
                             }
                             f.jars.push_str(&rel.display().to_string());
                         }
+                        let best = javadl::best_driver(&found, &f.conn.url);
+                        self.status = match (&best, f.conn.driver.trim().is_empty()) {
+                            (Some(c), true) => {
+                                f.conn.driver = c.clone();
+                                tf!("✔ Driver del jar: {clase}", clase = c)
+                            }
+                            (Some(c), false) if f.conn.driver.trim() != c => tf!("El jar trae {clase}; se mantiene la clase escrita ({escrita}).", clase = c, escrita = f.conn.driver.trim()),
+                            (Some(c), false) => tf!("✔ Driver del jar: {clase}", clase = c),
+                            (None, _) => problems.first().cloned().unwrap_or_default(),
+                        };
                     }
                 }
             }
@@ -2679,7 +2697,8 @@ impl App {
             let missing: Vec<_> = jars.iter().filter(|p| !p.is_file()).collect();
             // Sin jar propio se cargan todos los de drivers/: puede haber otros, pero no el de esta base.
             let template = template_for(&f.conn.url);
-            let other = template.and_then(javadl::jar_hint).is_some_and(|h| {
+            // Con la clase escrita (o detectada al añadir el jar) no se adivina por el nombre.
+            let other = f.conn.driver.trim().is_empty() && template.and_then(javadl::jar_hint).is_some_and(|h| {
                 !jars.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(h)))
             });
             if jars.is_empty() || !missing.is_empty() || other {
@@ -2699,7 +2718,10 @@ impl App {
                             ui.label(m);
                         }
                         Some(Dl::Failed(e)) => {
-                            ui.colored_label(RED, e);
+                            ui.colored_label(RED, e).on_hover_text(t!("Sin internet: copia el jar del driver a este equipo y elígelo con «Añadir…»; se lee su clase sola."));
+                            if ui.button(t!("Añadir jar del disco…")).clicked() {
+                                pick_jar = true;
+                            }
                         }
                         _ => {}
                     }
