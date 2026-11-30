@@ -457,3 +457,12 @@ Carpeta del JDK o JRE	JDK or JRE folder	Dossier du JDK ou JRE
 ✔ Java elegido: {java}	✔ Java chosen: {java}	✔ Java choisi : {java}
 ✖ En {ruta} no hay un Java (falta bin\\java).	✖ There is no Java in {ruta} (bin\\java is missing).	✖ Pas de Java dans {ruta} (bin\\java manque).
 ✖ No existe: {ruta}	✖ Does not exist: {ruta}	✖ N’existe pas : {ruta}
+Lo que haga el driver	Driver default	Comportement du pilote
+Sin cifrar	Not encrypted	Non chiffré
+Cifrado, sin verificar el certificado	Encrypted, certificate not verified	Chiffré, certificat non vérifié
+Cifrado y verificar el certificado	Encrypted, certificate verified	Chiffré, certificat vérifié
+Cifrado (TLS)	Encryption (TLS)	Chiffrement (TLS)
+Cómo cifra la conexión el driver. Cambia los parámetros de la URL o de «Propiedades» (se ven abajo).	How the driver encrypts the connection. It changes the URL or “Properties” parameters (shown below).	Comment le pilote chiffre la connexion. Modifie les paramètres de l’URL ou des « Propriétés » (visibles plus bas).
+Personalizado (ver propiedades)	Custom (see properties)	Personnalisé (voir les propriétés)
+Servidor antiguo (TLS 1.0/1.1)	Old server (TLS 1.0/1.1)	Ancien serveur (TLS 1.0/1.1)
+Para servidores que solo hablan TLS 1.0/1.1 o cifrados viejos (p. ej. SQL Server 2008–2014 sin actualizar), que Java 8u291+ y 11+ traen desactivados. Al usarla, conector reinicia su Java una vez con ellos permitidos (afecta a todas las conexiones hasta cerrar conector).	For servers that only speak TLS 1.0/1.1 or old ciphers (e.g. unpatched SQL Server 2008–2014), which Java 8u291+ and 11+ disable. When used, conector restarts its Java once with them allowed (affects all connections until conector is closed).	Pour les serveurs qui ne parlent que TLS 1.0/1.1 ou d’anciens chiffrements (p. ex. SQL Server 2008–2014 non mis à jour), désactivés dans Java 8u291+ et 11+. À l’usage, conector redémarre son Java une fois en les autorisant (s’applique à toutes les connexions jusqu’à la fermeture de conector).

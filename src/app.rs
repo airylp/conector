@@ -468,6 +468,88 @@ fn results_text(tabs: &[ResultTab], log: &[(bool, String)]) -> String {
     out
 }
 
+/// Opciones de «Cifrado (TLS)» por tipo de base: (texto, parámetros que fija;
+/// `None` = quitar el parámetro). La primera = lo que haga el driver por defecto.
+type TlsChoice = (&'static str, &'static [(&'static str, Option<&'static str>)]);
+fn tls_choices(template: &str) -> &'static [TlsChoice] {
+    match template {
+        "SQL Server" => &[
+            ("Lo que haga el driver", &[("encrypt", None), ("trustServerCertificate", None)]),
+            ("Sin cifrar", &[("encrypt", Some("false")), ("trustServerCertificate", None)]),
+            ("Cifrado, sin verificar el certificado", &[("encrypt", Some("true")), ("trustServerCertificate", Some("true"))]),
+            ("Cifrado y verificar el certificado", &[("encrypt", Some("true")), ("trustServerCertificate", Some("false"))]),
+        ],
+        "PostgreSQL" => &[
+            ("Lo que haga el driver", &[("sslmode", None)]),
+            ("Sin cifrar", &[("sslmode", Some("disable"))]),
+            ("Cifrado, sin verificar el certificado", &[("sslmode", Some("require"))]),
+            ("Cifrado y verificar el certificado", &[("sslmode", Some("verify-full"))]),
+        ],
+        "MySQL" => &[
+            ("Lo que haga el driver", &[("sslMode", None)]),
+            ("Sin cifrar", &[("sslMode", Some("DISABLED"))]),
+            ("Cifrado, sin verificar el certificado", &[("sslMode", Some("REQUIRED"))]),
+            ("Cifrado y verificar el certificado", &[("sslMode", Some("VERIFY_IDENTITY"))]),
+        ],
+        "MariaDB" => &[
+            ("Lo que haga el driver", &[("sslMode", None)]),
+            ("Sin cifrar", &[("sslMode", Some("disable"))]),
+            ("Cifrado, sin verificar el certificado", &[("sslMode", Some("trust"))]),
+            ("Cifrado y verificar el certificado", &[("sslMode", Some("verify-full"))]),
+        ],
+        _ => &[],
+    }
+}
+
+/// Rango del valor de `key` dentro de la URL (`;k=v`, `?k=v` o `&k=v`, sin
+/// distinguir mayúsculas en la clave) y el del separador que lo precede.
+fn url_param_span(url: &str, key: &str) -> Option<(usize, std::ops::Range<usize>)> {
+    let low = url.to_lowercase();
+    let pat = format!("{}=", key.to_lowercase());
+    let mut from = 0;
+    while let Some(i) = low[from..].find(&pat).map(|i| i + from) {
+        if i > 0 && matches!(low.as_bytes()[i - 1], b';' | b'?' | b'&') {
+            let start = i + pat.len();
+            let end = url[start..].find([';', '&']).map_or(url.len(), |j| start + j);
+            return Some((i - 1, start..end));
+        }
+        from = i + 1;
+    }
+    None
+}
+
+/// Valor de un parámetro de conexión: en la URL o en las propiedades.
+fn conn_param(url: &str, props: &str, key: &str) -> Option<String> {
+    if let Some((_, r)) = url_param_span(url, key) {
+        return Some(url[r].to_owned());
+    }
+    props.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim().to_owned())
+}
+
+/// Fija o quita un parámetro: donde ya esté (URL o propiedades); si no está,
+/// en las propiedades (la URL no se toca).
+fn set_conn_param(url: &mut String, props: &mut String, key: &str, val: Option<&str>) {
+    if let Some((sep, r)) = url_param_span(url, key) {
+        match val {
+            Some(v) => url.replace_range(r, v),
+            None => {
+                let first_q = url.as_bytes()[sep] == b'?';
+                url.replace_range(sep..r.end, "");
+                // «?a=1&b=2» sin «a»: el siguiente pasa a ir tras «?».
+                if first_q && url[sep..].starts_with('&') {
+                    url.replace_range(sep..sep + 1, "?");
+                }
+            }
+        }
+        return;
+    }
+    let mut lines: Vec<String> = props.lines().filter(|l| !l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))).map(String::from).collect();
+    if let Some(v) = val {
+        lines.push(format!("{key}={v}"));
+    }
+    *props = lines.join("\n");
+}
+
 /// Título corto de una sentencia para su pestaña.
 fn short_title(sql: &str) -> String {
     let one: String = crate::sql::strip_leading_comments(sql).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2748,6 +2830,26 @@ impl App {
                 });
                 ui.end_row();
             }
+            // Cifrado y servidores antiguos (TLS 1.0/1.1).
+            let choices = template.map(tls_choices).unwrap_or(&[]);
+            form_label(ui, t!("Cifrado (TLS)")).on_hover_text(t!("Cómo cifra la conexión el driver. Cambia los parámetros de la URL o de «Propiedades» (se ven abajo)."));
+            ui.horizontal(|ui| {
+                if !choices.is_empty() {
+                    let cur = choices.iter().position(|(_, ps)| ps.iter().all(|(k, v)| conn_param(&f.conn.url, &f.props, k).as_deref().map(str::to_lowercase) == v.map(str::to_lowercase)));
+                    let text = cur.map_or(t!("Personalizado (ver propiedades)"), |i| crate::i18n::tr(choices[i].0));
+                    eframe::egui::ComboBox::from_id_salt("cifrado").selected_text(text).width(280.0).show_ui(ui, |ui| {
+                        for (i, (label, ps)) in choices.iter().enumerate() {
+                            if ui.selectable_label(cur == Some(i), crate::i18n::tr(label)).clicked() {
+                                for (k, v) in ps.iter() {
+                                    set_conn_param(&mut f.conn.url, &mut f.props, k, *v);
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.checkbox(&mut f.conn.legacy_tls, t!("Servidor antiguo (TLS 1.0/1.1)")).on_hover_text(t!("Para servidores que solo hablan TLS 1.0/1.1 o cifrados viejos (p. ej. SQL Server 2008–2014 sin actualizar), que Java 8u291+ y 11+ traen desactivados. Al usarla, conector reinicia su Java una vez con ellos permitidos (afecta a todas las conexiones hasta cerrar conector)."));
+            });
+            ui.end_row();
             form_label(ui, t!("Túnel SSH")).on_hover_text(t!("Usa el ssh del sistema (claves, agente, ~/.ssh/config). Nunca pide contraseña: hace falta una clave."));
             ui.horizontal(|ui| {
                 ui.add(TextEdit::singleline(&mut f.conn.ssh).hint_text(t!("usuario@bastión[:puerto] (vacío = sin túnel)")).desired_width((w * 0.5).max(160.0)));
@@ -4908,6 +5010,24 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parametros_de_cifrado() {
+        use super::{conn_param, set_conn_param};
+        let (mut u, mut p) = ("jdbc:sqlserver://h:1433;databaseName=x;Encrypt=true;trustServerCertificate=true".to_string(), String::new());
+        assert_eq!(conn_param(&u, &p, "encrypt").as_deref(), Some("true"));
+        set_conn_param(&mut u, &mut p, "encrypt", Some("false"));
+        set_conn_param(&mut u, &mut p, "trustServerCertificate", None);
+        assert_eq!(u, "jdbc:sqlserver://h:1433;databaseName=x;Encrypt=false");
+        assert!(p.is_empty());
+        let (mut u, mut p) = ("jdbc:postgresql://h/db?sslmode=require&user=a".to_string(), "x=1".to_string());
+        set_conn_param(&mut u, &mut p, "sslmode", None);
+        assert_eq!(u, "jdbc:postgresql://h/db?user=a");
+        // Si no está en la URL, va a las propiedades.
+        set_conn_param(&mut u, &mut p, "sslmode", Some("disable"));
+        assert_eq!((u.as_str(), p.as_str()), ("jdbc:postgresql://h/db?user=a", "x=1\nsslmode=disable"));
+        assert_eq!(conn_param(&u, &p, "SSLMODE").as_deref(), Some("disable"));
+    }
+
     #[test]
     fn guardar_todo_en_texto() {
         let cell = |v: Option<&str>| v.map(|x| x.into());

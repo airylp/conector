@@ -30,6 +30,14 @@ public final class ConectorHelper {
     public static void main(String[] args) throws Exception {
         // Lo que impriman los drivers no debe mezclarse con el protocolo.
         System.setOut(System.err);
+        // «Servidor antiguo (TLS 1.0/1.1)» en alguna conexión: Java 8u291+ y 11+
+        // traen TLS 1.0/1.1 (y cifrados RSA/3DES/SHA-1 de servidores viejos)
+        // desactivados. Se fija antes de cualquier TLS; afecta solo a este proceso.
+        if (Boolean.getBoolean("conector.tlsAntiguo")) {
+            java.security.Security.setProperty("jdk.tls.disabledAlgorithms",
+                "SSLv3, RC4, DES, MD5withRSA, DH keySize < 1024, EC keySize < 224, anon, NULL");
+            java.security.Security.setProperty("jdk.certpath.disabledAlgorithms", "MD2, MD5, RSA keySize < 1024, DSA keySize < 1024");
+        }
         ExecutorService pool = Executors.newCachedThreadPool(new ThreadFactory() {
             public Thread newThread(Runnable r) {
                 Thread t = new Thread(r, "peticion");
@@ -1065,6 +1073,20 @@ public final class ConectorHelper {
 
     static String describe(Throwable e) {
         if (e instanceof ClassNotFoundException) return "no se encuentra la clase del driver: " + e.getMessage() + " (¿falta el jar o está mal escrita?)";
+        // TLS: pistas de qué tocar en la conexión.
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            String m = String.valueOf(t.getMessage());
+            if (m.contains("No appropriate protocol") || m.contains("protocol_version") || m.contains("Unsupported protocol") || m.contains("Received fatal alert: handshake_failure")) {
+                String base = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                return base + (Boolean.getBoolean("conector.tlsAntiguo")
+                    ? " — TLS antiguo ya está permitido: prueba «Cifrado: sin cifrar» si el servidor lo admite."
+                    : " — El servidor parece usar TLS 1.0/1.1 (servidor antiguo): marca «Servidor antiguo (TLS 1.0/1.1)» en la conexión, o elige «Cifrado: sin cifrar» si no exige cifrado.");
+            }
+            if (m.contains("PKIX path building failed") || m.contains("unable to find valid certification path")) {
+                String base = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                return base + " — Java no confía en el certificado del servidor: elige «Cifrado: sin verificar el certificado» o agrega su CA al cacerts de este Java con keyutil.";
+            }
+        }
         // Driver compilado para un Java más nuevo que el que corre el auxiliar.
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof UnsupportedClassVersionError) {

@@ -39,6 +39,8 @@ pub struct Conn {
     /// Destino visto desde el bastión (`host:puerto`); vacío = el de la URL.
     pub ssh_dest: String,
     pub ssh_opts: String,
+    /// Servidor antiguo: permitir TLS 1.0/1.1 y cifrados viejos (ver `bridge`).
+    pub legacy_tls: bool,
 }
 
 impl Conn {
@@ -71,6 +73,9 @@ impl Conn {
         kv("ssh_clave", &self.ssh_key);
         kv("ssh_destino", &self.ssh_dest);
         kv("ssh_opciones", &self.ssh_opts);
+        if self.legacy_tls {
+            kv("tls_antiguo", "si");
+        }
         for (k, v) in &self.props {
             s.push_str("prop.");
             s.push_str(&esc(k).replace('=', "\\="));
@@ -104,6 +109,7 @@ impl Conn {
                 "ssh_clave" => c.ssh_key = v,
                 "ssh_destino" => c.ssh_dest = v,
                 "ssh_opciones" => c.ssh_opts = v,
+                "tls_antiguo" => c.legacy_tls = v.trim() == "si",
                 k => {
                     if let Some(p) = k.strip_prefix("prop.") {
                         c.props.push((unesc(p), v));
@@ -706,6 +712,7 @@ mod tests {
             ssh_key: "~/.ssh/id_ed25519".into(),
             ssh_dest: "db.interna:5432".into(),
             ssh_opts: "-o ProxyJump=otro".into(),
+            legacy_tls: true,
         };
         assert_eq!(Conn::from_text("x", &c.to_text()), c);
     }

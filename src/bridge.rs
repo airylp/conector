@@ -42,6 +42,8 @@ enum Cmd {
     /// La orden `id` no se pudo enviar (p. ej. falló su túnel SSH).
     Fail(u64, String),
     Restart,
+    /// Pasar a modo «TLS antiguo»: Java se reinicia con TLS 1.0/1.1 permitidos.
+    Legacy,
     Stop,
 }
 
@@ -64,6 +66,8 @@ pub struct Bridge {
 pub struct Handle {
     tx: Sender<Cmd>,
     next: Arc<AtomicU64>,
+    /// Java ya corre (o correrá) con TLS 1.0/1.1 permitidos.
+    legacy: Arc<AtomicBool>,
 }
 
 impl Handle {
@@ -73,6 +77,12 @@ impl Handle {
     pub fn send(&self, cmd: &str, fields: &[(&str, &str)]) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let get = |k: &str| fields.iter().find(|(a, _)| *a == k).map(|(_, v)| v.to_string()).unwrap_or_default();
+        // Una conexión con «Servidor antiguo (TLS 1.0/1.1)»: los algoritmos
+        // desactivados se fijan al arrancar la JVM, así que se reinicia una vez y
+        // queda así hasta cerrar conector (afecta a todas las conexiones).
+        if get("tls_antiguo") == "1" && !self.legacy.swap(true, Ordering::SeqCst) {
+            let _ = self.tx.send(Cmd::Legacy);
+        }
         let jump = get("ssh");
         if jump.is_empty() {
             let _ = self.tx.send(Cmd::Send(id, proto::line(cmd, id, fields)));
@@ -124,7 +134,7 @@ impl Bridge {
             .name("java-escritor".into())
             .spawn(move || writer(cfg, crx, etx, wake, r))
             .expect("hilo");
-        Bridge { handle: Handle { tx, next: Arc::new(AtomicU64::new(1)) }, rx, running }
+        Bridge { handle: Handle { tx, next: Arc::new(AtomicU64::new(1)), legacy: Arc::new(AtomicBool::new(false)) }, rx, running }
     }
 
     pub fn handle(&self) -> Handle {
@@ -157,6 +167,9 @@ struct Proc {
 
 fn writer(cfg: Config, rx: Receiver<Cmd>, ev: Sender<Event>, wake: Waker, running: Arc<AtomicBool>) {
     let mut proc: Option<Proc> = None;
+    let mut legacy = false;
+    // Generación del proceso: el que se cierra por pasar a «TLS antiguo» no avisa.
+    let generation = Arc::new(AtomicU64::new(0));
     let stop = |p: &mut Option<Proc>, polite: bool| {
         if let Some(mut pr) = p.take() {
             if polite {
@@ -178,6 +191,13 @@ fn writer(cfg: Config, rx: Receiver<Cmd>, ev: Sender<Event>, wake: Waker, runnin
         match cmd {
             Cmd::Stop => break,
             Cmd::Restart => stop(&mut proc, false),
+            Cmd::Legacy => {
+                if !legacy {
+                    legacy = true;
+                    generation.fetch_add(1, Ordering::SeqCst);
+                    stop(&mut proc, true);
+                }
+            }
             Cmd::Fail(id, e) => {
                 let _ = ev.send(Event::Failed(id, e));
                 wake();
@@ -187,7 +207,7 @@ fn writer(cfg: Config, rx: Receiver<Cmd>, ev: Sender<Event>, wake: Waker, runnin
                     proc = None; // murió; se arranca otro
                 }
                 if proc.is_none() {
-                    match start(&cfg, ev.clone(), wake.clone(), running.clone()) {
+                    match start(&cfg, legacy, generation.clone(), ev.clone(), wake.clone(), running.clone()) {
                         Ok(p) => proc = Some(p),
                         Err(e) => {
                             let _ = ev.send(Event::Failed(id, e));
@@ -209,8 +229,9 @@ fn writer(cfg: Config, rx: Receiver<Cmd>, ev: Sender<Event>, wake: Waker, runnin
     stop(&mut proc, true);
 }
 
-fn start(cfg: &Config, ev: Sender<Event>, wake: Waker, running: Arc<AtomicBool>) -> Result<Proc, String> {
-    let mut cmd = command(cfg)?;
+fn start(cfg: &Config, legacy: bool, generation: Arc<AtomicU64>, ev: Sender<Event>, wake: Waker, running: Arc<AtomicBool>) -> Result<Proc, String> {
+    let mut cmd = command(cfg, legacy)?;
+    let mine = generation.load(Ordering::SeqCst);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_console(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("no se pudo ejecutar Java ({e}). Configura la ruta de Java en Ajustes o JAVA_HOME."))?;
@@ -255,6 +276,9 @@ fn start(cfg: &Config, ev: Sender<Event>, wake: Waker, running: Arc<AtomicBool>)
                     }
                 }
             }
+            if generation.load(Ordering::SeqCst) != mine {
+                return; // reiniciado a propósito (TLS antiguo): sin avisar
+            }
             running.store(false, Ordering::Relaxed);
             // Dar tiempo a que stderr termine de leerse.
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -298,6 +322,9 @@ pub fn conn_fields(c: &crate::store::Conn, password: &str, catalog: &Path) -> Re
     }
     for (k, v) in &c.props {
         f.push((format!("prop.{k}"), x(v)?));
+    }
+    if c.legacy_tls {
+        f.push(("tls_antiguo".into(), "1".into()));
     }
     // Túnel SSH: lo abre `Handle::send` antes de mandar la orden (ver `tunnel`).
     if !c.ssh.trim().is_empty() {
@@ -344,7 +371,7 @@ pub fn java_available(setting: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(&p).is_file()))
 }
 
-fn command(cfg: &Config) -> Result<Command, String> {
+fn command(cfg: &Config, legacy: bool) -> Result<Command, String> {
     // Pruebas: un auxiliar falso (`sh -c`).
     if let Some(fake) = std::env::var_os("CONECTOR_AUXILIAR") {
         let mut c = Command::new("sh");
@@ -358,6 +385,10 @@ fn command(cfg: &Config) -> Result<Command, String> {
     c.args(["-Xss512k", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Dfile.encoding=UTF-8"]);
     let opts = if cfg.jvm_opts.trim().is_empty() { "-Xmx384m" } else { cfg.jvm_opts.as_str() };
     c.args(opts.split_whitespace());
+    if legacy {
+        // Servidores antiguos: ConectorHelper.main quita TLS 1.0/1.1 de los desactivados.
+        c.arg("-Dconector.tlsAntiguo=true");
+    }
     c.arg("-cp").arg(jar).arg(CLASS);
     Ok(c)
 }
