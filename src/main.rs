@@ -4,6 +4,7 @@
 #[macro_use]
 mod i18n;
 mod app;
+mod autoajuste;
 mod bridge;
 mod crypto;
 mod descarga;

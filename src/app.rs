@@ -67,6 +67,22 @@ impl ErrInfo {
     }
 }
 
+/// Arreglos que «Probar conexión» aplicó sola en esta prueba.
+#[derive(Default)]
+struct AutoTest {
+    /// Id de la conexión probada.
+    conn: String,
+    tried: Vec<&'static str>,
+    /// Texto de cada arreglo aplicado.
+    applied: Vec<String>,
+    /// El formulario no tenía cambios sin guardar al empezar (→ se guarda si conecta).
+    was_clean: bool,
+    /// Otro Java que hay que poner antes de reintentar (necesita el `Context`).
+    switch_java: Option<String>,
+    /// Resultado de guardar al final.
+    saved: Option<bool>,
+}
+
 enum TestState {
     Idle,
     Running { id: u64, since: Instant, limit: Duration },
@@ -470,8 +486,8 @@ fn results_text(tabs: &[ResultTab], log: &[(bool, String)]) -> String {
 
 /// Opciones de «Cifrado (TLS)» por tipo de base: (texto, parámetros que fija;
 /// `None` = quitar el parámetro). La primera = lo que haga el driver por defecto.
-type TlsChoice = (&'static str, &'static [(&'static str, Option<&'static str>)]);
-fn tls_choices(template: &str) -> &'static [TlsChoice] {
+pub(crate) type TlsChoice = (&'static str, &'static [(&'static str, Option<&'static str>)]);
+pub(crate) fn tls_choices(template: &str) -> &'static [TlsChoice] {
     match template {
         "SQL Server" => &[
             ("Lo que haga el driver", &[("encrypt", None), ("trustServerCertificate", None)]),
@@ -519,7 +535,7 @@ fn url_param_span(url: &str, key: &str) -> Option<(usize, std::ops::Range<usize>
 }
 
 /// Valor de un parámetro de conexión: en la URL o en las propiedades.
-fn conn_param(url: &str, props: &str, key: &str) -> Option<String> {
+pub(crate) fn conn_param(url: &str, props: &str, key: &str) -> Option<String> {
     if let Some((_, r)) = url_param_span(url, key) {
         return Some(url[r].to_owned());
     }
@@ -733,6 +749,8 @@ pub struct App {
     test: TestState,
     /// Nombre de la conexión probada (título de la ventana del resultado).
     test_name: String,
+    /// Ajustes automáticos de la prueba en curso (ver `autoajuste`).
+    auto: AutoTest,
     console: Console,
     explorer: Explorer,
     status: String,
@@ -822,6 +840,7 @@ impl App {
             meta_buf: HashMap::new(),
             test: TestState::Idle,
             test_name: String::new(),
+            auto: AutoTest::default(),
             console: Console { sql: "select 1".into(), ..Default::default() },
             explorer: Explorer::default(),
             status: String::new(),
@@ -1146,6 +1165,13 @@ impl App {
     }
 
     fn test(&mut self) {
+        if let Some(f) = &self.form {
+            self.auto = AutoTest { conn: f.conn.id.clone(), was_clean: !f.dirty(), ..Default::default() };
+        }
+        self.run_test();
+    }
+
+    fn run_test(&mut self) {
         let Some(f) = &self.form else { return };
         self.test_name = f.conn.name.clone();
         let fields = match self.request_fields(f) {
@@ -1159,6 +1185,62 @@ impl App {
         let limit = Duration::from_secs(f.conn.timeout.max(1) as u64 + if self.java.is_some() { 5 } else { 20 });
         let id = self.send("probar", &fields, Pending::Test);
         self.test = TestState::Running { id, since: Instant::now(), limit };
+    }
+
+    /// Si el error tiene arreglo conocido, lo aplica al formulario y vuelve a
+    /// probar (`true`). Máximo 5 arreglos por prueba.
+    fn auto_fix(&mut self, e: &ErrInfo) -> bool {
+        let Some(f) = &mut self.form else { return false };
+        if f.conn.id != self.auto.conn || self.auto.tried.len() >= 5 {
+            return false;
+        }
+        let template = template_for(&f.conn.url);
+        let state = crate::autoajuste::State { template, url: &f.conn.url, props: &f.props, legacy: f.conn.legacy_tls, driver: &f.conn.driver };
+        let current = bridge::java_path(&self.settings.java);
+        let cached = self.javas.lock().ok().and_then(|g| g.clone());
+        let java_for = |n: u32| {
+            let mut all = cached.unwrap_or_else(crate::javas::find);
+            all.retain(|j| j.major().is_some_and(|m| m >= n) && bridge::java_path(&j.home.to_string_lossy()) != current);
+            all.sort_by_key(|j| j.major());
+            all.first().map(|j| (j.home.to_string_lossy().into_owned(), j.label()))
+        };
+        let err = format!("{}\n{}", e.msg, e.detail);
+        let Some(fix) = crate::autoajuste::diagnose(&state, &err, &self.auto.tried, java_for) else { return false };
+        self.auto.tried.push(fix.key);
+        if fix.key == "legacy" {
+            // «Sin cifrar» viene después de probar con TLS antiguo.
+            self.auto.tried.retain(|k| *k != "plain");
+        }
+        use crate::autoajuste::Change;
+        for c in &fix.changes {
+            match c {
+                Change::Param(k, v) => set_conn_param(&mut f.conn.url, &mut f.props, k, *v),
+                Change::Legacy => f.conn.legacy_tls = true,
+                Change::ClearDriver => f.conn.driver.clear(),
+                Change::Java(home, _) => self.auto.switch_java = Some(home.clone()),
+            }
+        }
+        self.auto.applied.push(fix.text());
+        if self.auto.switch_java.is_none() {
+            self.run_test();
+        }
+        true
+    }
+
+    /// Cambia el Java de conector (ajuste guardado) y vuelve a probar.
+    fn apply_auto_java(&mut self, ctx: &Context) {
+        let Some(home) = self.auto.switch_java.take() else { return };
+        self.settings.java = home.clone();
+        self.settings_edit.java = home;
+        if let Err(e) = self.settings.save() {
+            self.status = tf!("No se pudieron guardar los ajustes: {e}", e = e);
+        }
+        self.disconnect();
+        self.bridge = new_bridge(ctx, &self.settings);
+        self.java = None;
+        self.java_ok = bridge::java_available(&self.settings.java);
+        self.pending.clear();
+        self.run_test();
     }
 
     fn connect(&mut self) {
@@ -1525,7 +1607,9 @@ impl App {
         match self.pending.remove(&id) {
             Some(Pending::Test) => {
                 if matches!(self.test, TestState::Running { id: t, .. } if t == id) {
-                    self.test = TestState::Err(e);
+                    if !self.auto_fix(&e) {
+                        self.test = TestState::Err(e);
+                    }
                 }
             }
             Some(Pending::Open) => {
@@ -1666,6 +1750,11 @@ impl App {
                 self.pending.remove(&m.id);
                 if matches!(self.test, TestState::Running { id, .. } if id == m.id) {
                     self.test = TestState::Ok(m.pairs().map(|(k, v)| (k.to_owned(), v.to_owned())).collect());
+                    // Conectó gracias a los ajustes automáticos: guardarlos si no había otros cambios.
+                    if !self.auto.applied.is_empty() && self.auto.was_clean && self.form.as_ref().is_some_and(|f| f.conn.id == self.auto.conn && f.mtime.is_some()) {
+                        self.save();
+                        self.auto.saved = Some(self.form.as_ref().is_some_and(|f| !f.dirty()));
+                    }
                     // Conectó: abrir la sesión de la consola para ver las tablas en el explorador.
                     let this = self.form.as_ref().map(|f| f.conn.id.clone());
                     let busy = self.console.running.is_some() || self.console.opening.is_some() || self.import_job.is_some() || self.export_job.is_some();
@@ -2917,6 +3006,23 @@ impl App {
     }
 
     fn test_result(&mut self, ui: &mut Ui, max_h: f32) {
+        if !self.auto.applied.is_empty() {
+            let ok = matches!(self.test, TestState::Ok(_));
+            let mut text = String::from(t!("Ajustes automáticos de la conexión:"));
+            for a in &self.auto.applied {
+                text.push_str("\n• ");
+                text.push_str(a);
+            }
+            text.push_str("\n");
+            text.push_str(match (&self.test, self.auto.saved) {
+                (TestState::Running { .. }, _) => t!("Probando otra vez…"),
+                (TestState::Ok(_), Some(true)) => t!("Conectó y se guardaron en la conexión."),
+                (TestState::Ok(_), _) => t!("Conectó: pulsa «Guardar» para conservarlos."),
+                _ => t!("Siguen en el formulario sin guardar: revísalos o descártalos."),
+            });
+            crate::estilo::alerta(ui, if ok { crate::estilo::Tipo::Exito } else { crate::estilo::Tipo::Info }, &text);
+            ui.add_space(8.0);
+        }
         match &self.test {
             TestState::Idle => {}
             TestState::Running { since, .. } => {
@@ -4881,6 +4987,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_bridge();
+        self.apply_auto_java(&ctx);
         self.check_timeouts(&ctx);
         self.debug_capture(&ctx);
         #[cfg(target_os = "macos")]
