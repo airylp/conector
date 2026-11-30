@@ -1,7 +1,9 @@
 //! Descargas: Java portátil (JRE de Eclipse Temurin, API de Adoptium) en
 //! `<config>/java/` y drivers JDBC desde Maven Central en `<catálogo>/drivers/`.
-//! Usa `curl` y `tar` del sistema (Windows 10+ los trae) como buscador: nada
-//! de TLS en el binario.
+//! Usa `curl` y `tar` del sistema (Windows 10 1803+ los trae en System32) como
+//! buscador: nada de TLS en el binario. En Windows sin ellos (versiones viejas,
+//! Server, PATH recortado) se descarga con PowerShell (`Invoke-WebRequest`) y se
+//! descomprime con `Expand-Archive`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,13 +19,19 @@ pub enum State {
 
 pub type Shared = Arc<Mutex<State>>;
 
+/// Prefijo del error cuando el programa no existe (para probar la alternativa).
+const NOT_FOUND: &str = "no encontrado: ";
+
 fn run(cmd: &mut Command) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    let out = cmd.output().map_err(|e| {
+        let what = format!("{:?}: {e}", cmd.get_program());
+        if e.kind() == std::io::ErrorKind::NotFound { format!("{NOT_FOUND}{what}") } else { what }
+    })?;
     if out.status.success() {
         Ok(())
     } else {
@@ -31,10 +39,76 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
+/// Un programa del sistema: en Windows, el de System32 si existe (no depende del PATH).
+fn system_tool(name: &str) -> Command {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let p = PathBuf::from(root).join("System32").join(format!("{name}.exe"));
+        if p.is_file() {
+            return Command::new(p);
+        }
+    }
+    Command::new(name)
+}
+
+/// PowerShell con un script; los datos van en variables de entorno (sin comillas que escapar).
+#[cfg(windows)]
+fn powershell(script: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Result<(), String> {
+    let mut c = system_tool("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
+    c.arg(format!("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; {script}"));
+    for (k, v) in vars {
+        c.env(k, v);
+    }
+    run(&mut c)
+}
+
+/// Descarga `url` a `path` con curl (o PowerShell en Windows si no hay curl).
+pub fn download(url: &str, path: &Path, accept: Option<&str>) -> Result<(), String> {
+    let mut c = system_tool("curl");
+    c.args(["-fsSL", "--retry", "2"]);
+    if let Some(a) = accept {
+        c.arg("-H").arg(format!("Accept: {a}"));
+    }
+    c.arg("-o").arg(path).arg(url);
+    match run(&mut c) {
+        #[cfg(windows)]
+        Err(e) if e.starts_with(NOT_FOUND) => powershell(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $h = @{}; if ($env:CONECTOR_ACCEPT) { $h['Accept'] = $env:CONECTOR_ACCEPT }; \
+             Invoke-WebRequest -UseBasicParsing -Headers $h -Uri $env:CONECTOR_URL -OutFile $env:CONECTOR_DEST",
+            &[("CONECTOR_URL", url.as_ref()), ("CONECTOR_DEST", path.as_os_str()), ("CONECTOR_ACCEPT", accept.unwrap_or("").as_ref())],
+        ),
+        r => r,
+    }
+}
+
+/// Texto de `url` (a través de un temporal, igual con curl que con PowerShell).
+pub fn get_text(url: &str, accept: Option<&str>) -> Result<String, String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tmp = std::env::temp_dir().join(format!("conector-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let r = download(url, &tmp, accept).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+    let _ = std::fs::remove_file(&tmp);
+    r.map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Descomprime `archive` en `dir` con tar (o Expand-Archive en Windows si no hay tar).
+fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
+    match run(system_tool("tar").arg("-xf").arg(archive).arg("-C").arg(dir)) {
+        #[cfg(windows)]
+        Err(e) if e.starts_with(NOT_FOUND) => powershell(
+            "Expand-Archive -LiteralPath $env:CONECTOR_ZIP -DestinationPath $env:CONECTOR_DIR -Force",
+            &[("CONECTOR_ZIP", archive.as_os_str()), ("CONECTOR_DIR", dir.as_os_str())],
+        ),
+        r => r,
+    }
+}
+
 /// Descarga `url` a `dest` (vía temporal: nunca deja un archivo a medias).
 pub fn fetch(url: &str, dest: &Path) -> Result<(), String> {
     let tmp = dest.with_extension("descargando");
-    let r = run(Command::new("curl").args(["-fsSL", "--retry", "2", "-o"]).arg(&tmp).arg(url));
+    let r = download(url, &tmp, None);
     match r.and_then(|_| std::fs::rename(&tmp, dest).map_err(|e| e.to_string())) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -45,11 +119,7 @@ pub fn fetch(url: &str, dest: &Path) -> Result<(), String> {
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
-    let out = Command::new("curl").args(["-fsSL", "--retry", "2", url]).output().map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("no se pudo leer {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    get_text(url, None).map_err(|e| format!("no se pudo leer {url}: {e}"))
 }
 
 fn spawn(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, job: impl FnOnce(&dyn Fn(String)) -> Result<String, String> + Send + 'static) {
@@ -110,7 +180,7 @@ pub fn download_java(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>) {
         progress("Descargando Java (Temurin 21 JRE, ~50 MB)…".into());
         fetch(&url, &archive)?;
         progress("Descomprimiendo…".into());
-        let r = run(Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&dir));
+        let r = extract(&archive, &dir);
         let _ = std::fs::remove_file(&archive);
         r.map_err(|e| format!("no se pudo descomprimir: {e}"))?;
         let java = installed().ok_or("no se encontró bin/java en lo descargado")?;
@@ -207,6 +277,22 @@ pub fn download_driver(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, templa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descarga_y_texto_locales() {
+        let dir = std::env::temp_dir().join(format!("conector-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("origen.txt");
+        std::fs::write(&src, "hola ñ").unwrap();
+        let url = format!("file://{}", src.display());
+        assert_eq!(super::get_text(&url, Some("text/plain")).unwrap(), "hola ñ");
+        let dest = dir.join("copia.txt");
+        super::fetch(&url, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hola ñ");
+        assert!(super::fetch(&format!("file://{}/no-existe", dir.display()), &dir.join("x")).is_err());
+        assert!(!dir.join("x.descargando").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn wait(st: &Shared) -> State {

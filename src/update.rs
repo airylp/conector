@@ -164,17 +164,17 @@ impl Updater {
         let (stage, installer) = (u.stage.clone(), u.installer.clone());
         std::thread::spawn(move || {
             let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
-            let out = hidden(Command::new("curl").args(["-fsSL", "-H", "Accept: application/vnd.github+json", &url]).env("PATH", path_env())).output();
+            // curl (o PowerShell en un Windows sin curl), como las descargas de Java y drivers.
+            let out = crate::javadl::get_text(&url, Some("application/vnd.github+json"));
             let new = match out {
-                Ok(o) if o.status.success() => match parse_release(&String::from_utf8_lossy(&o.stdout)) {
+                Ok(o) => match parse_release(&o) {
                     Some((tag, setup)) => {
                         *installer.lock().unwrap() = setup;
                         if current_version() == Some(tag.as_str()) { Stage::UpToDate(tag) } else { Stage::Available(tag) }
                     }
                     None => Stage::Failed(t!("respuesta inesperada de GitHub").into()),
                 },
-                Ok(o) => Stage::Failed(tf!("no se pudo consultar GitHub: {e}", e = String::from_utf8_lossy(&o.stderr).trim())),
-                Err(e) => Stage::Failed(tf!("no se pudo ejecutar curl: {e}", e = e)),
+                Err(e) => Stage::Failed(tf!("no se pudo consultar GitHub: {e}", e = e)),
             };
             *stage.lock().unwrap() = new;
             ctx.request_repaint();
@@ -197,13 +197,13 @@ impl Updater {
                         let target = std::env::temp_dir().join("conector-setup.exe");
                         log.lock().unwrap().push(format!("curl {url}"));
                         ctx.request_repaint();
-                        match hidden(Command::new("curl").args(["-fsSL", "-o"]).arg(&target).arg(&url)).output() {
-                            Ok(o) if o.status.success() && target.is_file() => {
+                        match crate::javadl::download(&url, &target, None) {
+                            Ok(()) if target.is_file() => {
                                 log.lock().unwrap().push(format!("==> {}", target.display()));
                                 Stage::Done(target)
                             }
-                            Ok(o) => Stage::Failed(tf!("no se pudo descargar: {e}", e = String::from_utf8_lossy(&o.stderr).trim())),
-                            Err(e) => Stage::Failed(tf!("no se pudo ejecutar curl: {e}", e = e)),
+                            Ok(()) => Stage::Failed(tf!("no se pudo descargar: {e}", e = target.display().to_string())),
+                            Err(e) => Stage::Failed(tf!("no se pudo descargar: {e}", e = e)),
                         }
                     }
                 };
