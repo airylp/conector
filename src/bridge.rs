@@ -388,6 +388,9 @@ fn command(cfg: &Config, legacy: bool) -> Result<Command, String> {
     if legacy {
         // Servidores antiguos: ConectorHelper.main quita TLS 1.0/1.1 de los desactivados.
         c.arg("-Dconector.tlsAntiguo=true");
+        // Drivers de SQL Server anteriores al 3.0 (sqljdbc 1.x/2.0) fallan con
+        // «Unexpected rethrowing» por la protección BEAST (división de registros CBC).
+        c.arg("-Djsse.enableCBCProtection=false");
     }
     c.arg("-cp").arg(jar).arg(CLASS);
     Ok(c)
@@ -447,8 +450,25 @@ done"#;
 
     /// El auxiliar falso es un script de sh: solo en Unix.
     #[cfg(unix)]
+    /// Las pruebas que dependen de CONECTOR_AUXILIAR no corren a la vez.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn opciones_de_servidor_antiguo() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: con ENV tomado nadie más lee ni cambia CONECTOR_AUXILIAR.
+        unsafe { std::env::remove_var("CONECTOR_AUXILIAR") };
+        let cfg = Config { java: "/no/existe/java".into(), jvm_opts: String::new() };
+        let args = |legacy| command(&cfg, legacy).map(|c| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap();
+        let a = args(true);
+        assert!(a.contains(&"-Dconector.tlsAntiguo=true".into()) && a.contains(&"-Djsse.enableCBCProtection=false".into()));
+        assert!(a.iter().position(|x| x.contains("CBC")) < a.iter().position(|x| x == "-cp"));
+        assert!(!args(false).iter().any(|x| x.contains("CBC") || x.contains("tlsAntiguo")));
+    }
+
     #[test]
     fn fake_helper_roundtrip_and_restart() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: solo este test usa CONECTOR_AUXILIAR.
         unsafe { std::env::set_var("CONECTOR_AUXILIAR", FAKE) };
         let mut b = Bridge::new(Config::default(), Arc::new(|| {}));

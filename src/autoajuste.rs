@@ -99,17 +99,27 @@ pub fn diagnose(s: &State, err: &str, tried: &[&'static str], java_for: impl FnO
         push("driver", t!("la clase del driver no está en los jar").into(), vec![Change::ClearDriver]);
     }
 
-    // TLS: protocolo o cifrados que Java ya no permite.
-    if has(&["no appropriate protocol", "protocol_version", "unsupported protocol", "handshake_failure", "protocol is disabled"]) {
-        if !s.legacy {
-            push("legacy", t!("el servidor solo acepta TLS 1.0/1.1").into(), vec![Change::Legacy]);
-        }
-        push("plain", t!("el servidor sigue sin aceptar el cifrado de Java").into(), s.tls(1));
-    }
-
     // Certificado en el que Java no confía (o de otro nombre).
     if has(&["pkix path building failed", "unable to find valid certification path", "certificate_unknown", "no subject alternative", "no name matching", "certificateexception"]) {
         push("trust", t!("Java no confía en el certificado del servidor").into(), s.tls(2));
+    }
+
+    // TLS: protocolo o cifrados que Java ya no permite. «Unexpected rethrowing»
+    // = el driver de SQL Server en Java 8 cuando el servidor corta el saludo TLS.
+    if has(&["no appropriate protocol", "protocol_version", "unsupported protocol", "handshake_failure", "protocol is disabled", "unexpected rethrowing", "remote host terminated the handshake", "could not establish a secure connection"]) {
+        let sqlserver = s.template == Some("SQL Server");
+        if !s.legacy {
+            // Los servidores antiguos suelen tener certificado autofirmado: no verificarlo de paso.
+            let mut c = vec![Change::Legacy];
+            if sqlserver && conn_param(s.url, s.props, "encrypt").is_none_or(|v| !v.eq_ignore_ascii_case("false")) {
+                c.extend(s.params(&[("trustServerCertificate", Some("true"))]));
+            }
+            push("legacy", t!("el servidor solo acepta TLS 1.0/1.1").into(), c);
+        }
+        if sqlserver {
+            push("tlsv1", t!("el servidor solo acepta TLS 1.0").into(), s.params(&[("sslProtocol", Some("TLSv1"))]));
+        }
+        push("plain", t!("el servidor sigue sin aceptar el cifrado de Java").into(), s.tls(1));
     }
 
     // El servidor no tiene SSL y se le exige.
@@ -150,12 +160,17 @@ mod tests {
         let err = "The driver could not establish a secure connection to SQL Server by using Secure Sockets Layer (SSL) encryption. Error: \"No appropriate protocol (protocol is disabled or cipher suites are inappropriate)\".";
         let url = "jdbc:sqlserver://h:1433;encrypt=true";
         let f = diagnose(&st(url, "", false), err, &[], |_| None).unwrap();
-        assert_eq!(f.changes, vec![Change::Legacy]);
-        // Ya probado con TLS antiguo: sin cifrar.
+        assert_eq!(f.changes, vec![Change::Legacy, Change::Param("trustServerCertificate", Some("true"))]);
+        // Ya probado con TLS antiguo: solo TLS 1.0 y luego sin cifrar.
         let f = diagnose(&st(url, "", true), err, &["legacy"], |_| None).unwrap();
+        assert_eq!(f.changes, vec![Change::Param("sslProtocol", Some("TLSv1"))]);
+        let f = diagnose(&st(url, "", true), err, &["legacy", "tlsv1"], |_| None).unwrap();
         assert_eq!(f.changes, vec![Change::Param("encrypt", Some("false"))]);
+        // El error de Java 8.
+        let r = "The driver could not establish a secure connection to SQL Server by using Secure Sockets Layer (SSL) encryption. Error: Unexpected rethrowing.";
+        assert_eq!(diagnose(&st(url, "", false), r, &[], |_| None).unwrap().key, "legacy");
         // Ya sin cifrar: nada más que hacer.
-        assert!(diagnose(&st("jdbc:sqlserver://h;encrypt=false", "", true), err, &["legacy"], |_| None).is_none());
+        assert!(diagnose(&st("jdbc:sqlserver://h;encrypt=false;sslProtocol=TLSv1", "", true), err, &["legacy"], |_| None).is_none());
     }
 
     #[test]

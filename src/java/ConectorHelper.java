@@ -35,7 +35,9 @@ public final class ConectorHelper {
         // desactivados. Se fija antes de cualquier TLS; afecta solo a este proceso.
         if (Boolean.getBoolean("conector.tlsAntiguo")) {
             java.security.Security.setProperty("jdk.tls.disabledAlgorithms",
-                "SSLv3, RC4, DES, MD5withRSA, DH keySize < 1024, EC keySize < 224, anon, NULL");
+                "SSLv3, DES, MD5withRSA, DH keySize < 768, EC keySize < 224, anon, NULL");
+            // Por si se lanza sin la opción: los drivers viejos de SQL Server no soportan la división de registros CBC.
+            if (System.getProperty("jsse.enableCBCProtection") == null) System.setProperty("jsse.enableCBCProtection", "false");
             java.security.Security.setProperty("jdk.certpath.disabledAlgorithms", "MD2, MD5, RSA keySize < 1024, DSA keySize < 1024");
         }
         ExecutorService pool = Executors.newCachedThreadPool(new ThreadFactory() {
@@ -1076,7 +1078,7 @@ public final class ConectorHelper {
         // TLS: pistas de qué tocar en la conexión.
         for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
             String m = String.valueOf(t.getMessage());
-            if (m.contains("No appropriate protocol") || m.contains("protocol_version") || m.contains("Unsupported protocol") || m.contains("Received fatal alert: handshake_failure")) {
+            if (m.contains("No appropriate protocol") || m.contains("protocol_version") || m.contains("Unsupported protocol") || m.contains("Received fatal alert: handshake_failure") || m.contains("Unexpected rethrowing") || m.contains("Remote host terminated the handshake")) {
                 String base = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 return base + (Boolean.getBoolean("conector.tlsAntiguo")
                     ? " — TLS antiguo ya está permitido: prueba «Cifrado: sin cifrar» si el servidor lo admite."

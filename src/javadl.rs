@@ -195,8 +195,10 @@ pub fn jar_hint(template: &str) -> Option<&'static str> {
 }
 
 /// Última versión estable de `maven-metadata.xml` (sin preview/alpha/beta/rc;
-/// en SQL Server, la de Java 11: `.jre11`).
-pub fn pick_version(metadata: &str, artifact: &str) -> Option<String> {
+/// en SQL Server, la del Java de conector: `.jre8` si es Java 8 o anterior,
+/// si no `.jre11`).
+pub fn pick_version(metadata: &str, artifact: &str, java: Option<u32>) -> Option<String> {
+    let mssql = if java.is_some_and(|j| j < 11) { ".jre8" } else { ".jre11" };
     let versions: Vec<&str> = metadata
         .split("<version>")
         .skip(1)
@@ -207,7 +209,7 @@ pub fn pick_version(metadata: &str, artifact: &str) -> Option<String> {
     versions
         .into_iter()
         .filter(|v| !unstable.iter().any(|u| v.to_ascii_lowercase().contains(u)))
-        .filter(|v| artifact != "mssql-jdbc" || v.ends_with(".jre11"))
+        .filter(|v| artifact != "mssql-jdbc" || v.ends_with(mssql))
         .max_by(|a, b| version_key(a).cmp(&version_key(b)))
         .map(String::from)
 }
@@ -217,13 +219,13 @@ fn version_key(v: &str) -> Vec<u64> {
 }
 
 /// Descarga el jar del driver a `<catálogo>/drivers/`.
-pub fn download_driver(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, template: String, catalog: PathBuf) {
+pub fn download_driver(state: &Shared, wake: Arc<dyn Fn() + Send + Sync>, template: String, catalog: PathBuf, java: Option<u32>) {
     *state.lock().unwrap() = State::Running(format!("Buscando el driver de {template}…"));
     spawn(state, wake, move |progress| {
         let (g, a) = maven_coords(&template).ok_or("sin driver conocido para esta plantilla")?;
         let base = format!("https://repo1.maven.org/maven2/{}/{a}", g.replace('.', "/"));
         let meta = fetch_text(&format!("{base}/maven-metadata.xml"))?;
-        let v = pick_version(&meta, a).ok_or("no hay versión estable publicada")?;
+        let v = pick_version(&meta, a, java).ok_or("no hay versión estable publicada")?;
         let dir = catalog.join("drivers");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let name = format!("{a}-{v}.jar");
@@ -356,7 +358,7 @@ mod tests {
         // SAFETY: test que se ejecuta solo (ignored).
         unsafe { std::env::set_var("CONECTOR_CONFIG", dir.join("config")) };
         let st: Shared = Arc::new(Mutex::new(State::Running(String::new())));
-        download_driver(&st, Arc::new(|| {}), "PostgreSQL".into(), dir.join("cat"));
+        download_driver(&st, Arc::new(|| {}), "PostgreSQL".into(), dir.join("cat"), None);
         let r = wait(&st);
         println!("driver: {r:?}");
         assert!(matches!(&r, State::Done(p) if p.starts_with("drivers/postgresql-") && dir.join("cat").join(p).is_file()));
@@ -375,8 +377,9 @@ mod tests {
     fn versions() {
         let m = "<metadata><versioning><versions><version>42.7.4</version><version>42.10.0</version>\
                  <version>43.0.0-rc1</version><version>42.9.1</version></versions></versioning></metadata>";
-        assert_eq!(pick_version(m, "postgresql").as_deref(), Some("42.10.0"));
+        assert_eq!(pick_version(m, "postgresql", None).as_deref(), Some("42.10.0"));
         let ms = "<version>12.8.1.jre11</version><version>12.8.1.jre8</version><version>13.1.0.jre11-preview</version><version>12.10.0.jre11</version>";
-        assert_eq!(pick_version(ms, "mssql-jdbc").as_deref(), Some("12.10.0.jre11"));
+        assert_eq!(pick_version(ms, "mssql-jdbc", Some(21)).as_deref(), Some("12.10.0.jre11"));
+        assert_eq!(pick_version(ms, "mssql-jdbc", Some(8)).as_deref(), Some("12.8.1.jre8"));
     }
 }

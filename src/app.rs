@@ -1189,11 +1189,9 @@ impl App {
 
     /// Si el error tiene arreglo conocido, lo aplica al formulario y vuelve a
     /// probar (`true`). Máximo 5 arreglos por prueba.
-    fn auto_fix(&mut self, e: &ErrInfo) -> bool {
-        let Some(f) = &mut self.form else { return false };
-        if f.conn.id != self.auto.conn || self.auto.tried.len() >= 5 {
-            return false;
-        }
+    /// Arreglo para el error `e` de la conexión del formulario.
+    fn diagnose_form(&self, e: &ErrInfo, tried: &[&'static str]) -> Option<crate::autoajuste::Fix> {
+        let f = self.form.as_ref()?;
         let template = template_for(&f.conn.url);
         let state = crate::autoajuste::State { template, url: &f.conn.url, props: &f.props, legacy: f.conn.legacy_tls, driver: &f.conn.driver };
         let current = bridge::java_path(&self.settings.java);
@@ -1205,12 +1203,16 @@ impl App {
             all.first().map(|j| (j.home.to_string_lossy().into_owned(), j.label()))
         };
         let err = format!("{}\n{}", e.msg, e.detail);
-        let Some(fix) = crate::autoajuste::diagnose(&state, &err, &self.auto.tried, java_for) else { return false };
-        self.auto.tried.push(fix.key);
-        if fix.key == "legacy" {
-            // «Sin cifrar» viene después de probar con TLS antiguo.
-            self.auto.tried.retain(|k| *k != "plain");
+        crate::autoajuste::diagnose(&state, &err, tried, java_for)
+    }
+
+    fn auto_fix(&mut self, e: &ErrInfo) -> bool {
+        if self.form.as_ref().is_none_or(|f| f.conn.id != self.auto.conn) || self.auto.tried.len() >= 5 {
+            return false;
         }
+        let Some(fix) = self.diagnose_form(e, &self.auto.tried) else { return false };
+        let Some(f) = &mut self.form else { return false };
+        self.auto.tried.push(fix.key);
         use crate::autoajuste::Change;
         for c in &fix.changes {
             match c {
@@ -1617,6 +1619,11 @@ impl App {
                     self.console.opening = None;
                     self.console.session = None;
                     self.console.queued = false;
+                    // Error con arreglo conocido: «Probar conexión» lo ajusta y, si conecta, abre la sesión.
+                    let same = self.form.as_ref().is_some_and(|f| f.conn.id == self.console.session_conn);
+                    if same && matches!(self.test, TestState::Idle) && self.diagnose_form(&e, &[]).is_some() {
+                        self.test();
+                    }
                     self.console.error = Some(e);
                 }
             }
@@ -2467,11 +2474,25 @@ impl App {
         self.java_dl = Some(st);
     }
 
+    /// Versión principal del Java de conector (8, 11, 21…), si se sabe.
+    fn java_major(&self) -> Option<u32> {
+        // Ya arrancado: «Java 1.8.0_391 (…)».
+        if let Some(v) = self.java.as_deref().and_then(|j| j.strip_prefix("Java ")).and_then(|j| j.split_whitespace().next()) {
+            let f = crate::javas::Found { version: Some(v.to_owned()), ..crate::javas::describe(std::path::Path::new(""), "") };
+            if let Some(m) = f.major() {
+                return Some(m);
+            }
+        }
+        let exe = bridge::java_path(&self.settings.java);
+        let home = exe.parent()?.parent()?;
+        crate::javas::describe(home, "").major()
+    }
+
     fn download_driver(&mut self, ctx: &Context, template: &str) {
         let st: javadl::Shared = Arc::new(Mutex::new(Dl::Running(String::new())));
         // Si la conexión lista sus jar, el nuevo se añade; si no, ya lo coge de drivers/.
         let add = self.form.as_ref().is_some_and(|f| !f.jars.trim().is_empty());
-        javadl::download_driver(&st, Self::waker(ctx), template.to_owned(), self.catalog.dir.clone());
+        javadl::download_driver(&st, Self::waker(ctx), template.to_owned(), self.catalog.dir.clone(), self.java_major());
         self.driver_dl = Some((st, add));
     }
 
