@@ -239,7 +239,7 @@ pub fn apply(c: &mut crate::store::Conn, ch: &Change) {
             c.jars = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
             c.driver.clear();
         }
-        Change::Java(..) => {}
+        Change::Java(home, _) => c.java = home.clone(),
     }
 }
 

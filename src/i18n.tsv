@@ -518,3 +518,18 @@ Sin internet: copia a este equipo la carpeta del kit (o el zip conector-kit de l
 ✔* = conecta tras ajustar · clic en una que conecta: usarla	✔* = connects after fixes · click one that connects to use it	✔* = se connecte après ajustement · cliquez sur une qui se connecte pour l'utiliser
 ✖ En {ruta} no hay carpetas javas ni drivers.	✖ {ruta} has no javas or drivers folder.	✖ {ruta} ne contient ni dossier javas ni dossier drivers.
 El servidor no responde ({e}). Revisa la dirección, el puerto, que esté encendido y el cortafuegos: no es problema de Java ni de drivers.	The server does not respond ({e}). Check the address, the port, that it is running and the firewall: it is not a Java or driver problem.	Le serveur ne répond pas ({e}). Vérifiez l'adresse, le port, qu'il est démarré et le pare-feu : ce n'est pas un problème de Java ni de pilotes.
+Usuario o contraseña incorrectos: se detuvo para no bloquear la cuenta. Corrígelos y vuelve a probar.	Wrong user or password: stopped so the account does not get locked. Fix them and test again.	Utilisateur ou mot de passe incorrect : arrêt pour ne pas bloquer le compte. Corrigez-les et réessayez.
+Cifrado y red	Encryption and network	Chiffrement et réseau
+Del kit ⏷	From the kit ⏷	Du kit ⏷
+Driver y Java	Driver and Java	Pilote et Java
+El de Ajustes ({java})	The one in Settings ({java})	Celui des Réglages ({java})
+JAVA_HOME o PATH	JAVA_HOME or PATH	JAVA_HOME ou PATH
+Java con el que se conecta. «El de Ajustes» = el de todas; al conectar, conector arranca el que haga falta.	Java used to connect. “The one in Settings” = the one for all; when connecting, conector starts whichever is needed.	Java utilisé pour se connecter. « Celui des Réglages » = celui de toutes ; à la connexion, conector démarre celui qu'il faut.
+Java de Ajustes	Java from Settings	Java des Réglages
+Más opciones	More options	Plus d'options
+SSH {destino}	SSH {destino}	SSH {destino}
+drivers del catálogo	catalog drivers	pilotes du catalogue
+espera {s} s	timeout {s} s	délai {s} s
+notas	notes	notes
+servidor antiguo	old server	ancien serveur
+{n} propiedades	{n} properties	{n} propriétés

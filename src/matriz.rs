@@ -26,6 +26,20 @@ pub struct Cell {
     pub changes: Vec<autoajuste::Change>,
     pub msg: String,
     pub product: String,
+    /// Usuario o contraseña incorrectos: la matriz se detiene (no bloquear la cuenta).
+    pub auth: bool,
+}
+
+/// Error de autenticación (no de Java, driver ni red): SQL Server 18456, MySQL 1045,
+/// Oracle ORA-01017, PostgreSQL 28P01, SQLSTATE 28xxx.
+pub fn is_auth_error(pairs: &[(String, String)]) -> bool {
+    let get = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str()).unwrap_or("");
+    let code = get("codigo").trim();
+    let state = get("sqlstate").trim();
+    let msg = get("mensaje").to_lowercase();
+    ["18456", "1045", "1017"].contains(&code)
+        || state.starts_with("28")
+        || ["login failed for user", "error de inicio de sesión del usuario", "access denied for user", "ora-01017", "password authentication failed", "invalid username/password", "échec de l'ouverture de session"].iter().any(|p| msg.contains(p))
 }
 
 pub fn run(dir: &Path, fix: bool) -> ExitCode {
@@ -64,6 +78,9 @@ pub fn run(dir: &Path, fix: bool) -> ExitCode {
     }
     let _ = std::fs::write(&tsv, t);
     let _ = std::fs::write(&html, report(&conns, &javas, &jars, &cells, fix));
+    if cells.iter().any(|c| c.auth) {
+        println!("Usuario o contraseña incorrectos: se detuvo para no bloquear la cuenta.");
+    }
     println!("Informe: {}", html.display());
     let ok = cells.iter().filter(|c| c.ok == Some(true)).count();
     println!("{ok} de {} combinaciones conectan", cells.iter().filter(|c| c.ok.is_some()).count());
@@ -96,8 +113,19 @@ pub fn run_cells(
     stop: &std::sync::atomic::AtomicBool,
     on_cell: &(dyn Fn(&Cell) + Sync),
 ) -> Vec<Cell> {
-    let queue = Mutex::new(work.into_iter());
+    let mut work = work.into_iter();
     let cells = Mutex::new(Vec::<Cell>::new());
+    // La primera combinación va sola: si el usuario o la contraseña están mal, un solo intento fallido.
+    if let Some((ci, ji, ki)) = work.next() {
+        let cell = probe(dir, &conns[ci], ci, &javas[ji], ji, &jars[ki], ki, &password(&conns[ci]), fix);
+        on_cell(&cell);
+        let auth = cell.auth;
+        cells.lock().unwrap().push(cell);
+        if auth {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let queue = Mutex::new(work);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -106,6 +134,9 @@ pub fn run_cells(
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let Some((ci, ji, ki)) = queue.lock().unwrap().next() else { break };
                     let cell = probe(dir, &conns[ci], ci, &javas[ji], ji, &jars[ki], ki, &password(&conns[ci]), fix);
+                    if cell.auth {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     on_cell(&cell);
                     cells.lock().unwrap().push(cell);
                 }
@@ -225,7 +256,7 @@ pub fn jars_for(url: &str, jars: &[PathBuf]) -> Vec<usize> {
 
 #[allow(clippy::too_many_arguments)]
 fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usize, jar: &Path, ki: usize, password: &str, fix: bool) -> Cell {
-    let mut cell = Cell { conn: ci, java: ji, jar: ki, ok: None, ms: String::new(), fixes: Vec::new(), changes: Vec::new(), msg: String::new(), product: String::new() };
+    let mut cell = Cell { conn: ci, java: ji, jar: ki, auth: false, ok: None, ms: String::new(), fixes: Vec::new(), changes: Vec::new(), msg: String::new(), product: String::new() };
     // Driver para un Java más nuevo: ni se intenta.
     if let (Some((_, jre)), Some(m)) = (autoajuste::mssql_jar(&name(jar)), java.major()) {
         if jre > m {
@@ -249,9 +280,12 @@ fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usi
             cell.product = format!("{} {}", get("producto"), get("version")).trim().to_owned();
             return cell;
         }
-        let next = if fix && tried.len() < 5 { crate::cli_fix(&settings, dir, &c, &pairs, &tried, false, false) } else { None };
+        // Usuario o contraseña mal: ni ajustes ni más intentos (cada uno cuenta para el bloqueo).
+        let auth = is_auth_error(&pairs);
+        let next = if fix && !auth && tried.len() < 5 { crate::cli_fix(&settings, dir, &c, &pairs, &tried, false, false) } else { None };
         let Some(f) = next else {
             cell.ok = Some(false);
+            cell.auth = auth;
             let diag = get("diagnostico_tls");
             cell.msg = get("mensaje");
             if !diag.is_empty() {
@@ -291,6 +325,9 @@ th{font-weight:600;white-space:nowrap}th small{font-weight:400;color:var(--mut)}
         esc(std::env::consts::OS),
         if fix { "con ajuste automático" } else { "sin ajuste automático" }
     ));
+    if cells.iter().any(|c| c.auth) {
+        h.push_str("<p><b>✖ Usuario o contraseña incorrectos: se detuvo para no bloquear la cuenta.</b></p>");
+    }
     for (ci, c) in conns.iter().enumerate() {
         h.push_str(&format!("<h2>{}</h2><p class=m>{}</p><div class=w><table><tr><th>Driver</th>", esc(&c.name), esc(&c.url)));
         for j in javas {
@@ -345,4 +382,24 @@ th{font-weight:600;white-space:nowrap}th small{font-weight:400;color:var(--mut)}
     }
     h.push_str("</body></html>\n");
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_auth_error;
+
+    fn p(code: &str, state: &str, msg: &str) -> Vec<(String, String)> {
+        vec![("codigo".into(), code.into()), ("sqlstate".into(), state.into()), ("mensaje".into(), msg.into())]
+    }
+
+    #[test]
+    fn errores_de_autenticacion() {
+        assert!(is_auth_error(&p("18456", "S0001", "Login failed for user 'sa'.")));
+        assert!(is_auth_error(&p("18456", "S0001", "Error de inicio de sesión del usuario 'sa'.")));
+        assert!(is_auth_error(&p("1045", "28000", "Access denied for user 'root'@'x' (using password: YES)")));
+        assert!(is_auth_error(&p("1017", "72000", "ORA-01017: invalid username/password; logon denied")));
+        assert!(is_auth_error(&p("0", "28P01", "FATAL: password authentication failed for user")));
+        assert!(!is_auth_error(&p("0", "08S01", "The driver could not establish a secure connection")));
+        assert!(!is_auth_error(&p("0", "08001", "Connection refused")));
+    }
 }

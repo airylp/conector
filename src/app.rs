@@ -640,6 +640,8 @@ enum Picked {
     DbFile(std::path::PathBuf),
     /// Ajustes → Java → «Elegir…».
     JavaHome(std::path::PathBuf),
+    /// Datos de la conexión → Java → «Elegir…».
+    ConnJava(std::path::PathBuf),
     /// «Guardar todo…»: todos los resultados en un archivo de texto.
     AllResults(std::path::PathBuf),
 }
@@ -744,6 +746,9 @@ pub struct App {
     pub show_sidebar: bool,
     pub show_form: bool,
     bridge: Bridge,
+    /// Java con el que arrancó `bridge` (el de Ajustes o el de la conexión).
+    bridge_java: String,
+    egui_ctx: Context,
     java: Option<String>,
     java_ok: bool,
     java_log: String,
@@ -816,6 +821,8 @@ impl App {
         let entries = catalog.load();
         let mut app = App {
             bridge: new_bridge(&cc.egui_ctx, &settings),
+            bridge_java: settings.java.clone(),
+            egui_ctx: cc.egui_ctx.clone(),
             java_ok: bridge::java_available(&settings.java) || std::env::var_os("CONECTOR_AUXILIAR").is_some(),
             signature: catalog.signature(),
             settings_edit: settings.clone(),
@@ -1181,6 +1188,8 @@ impl App {
     }
 
     fn run_test(&mut self) {
+        let Some(java) = self.form.as_ref().map(|f| self.java_of(&f.built())) else { return };
+        self.ensure_java(java);
         let Some(f) = &self.form else { return };
         self.test_name = f.conn.name.clone();
         let fields = match self.request_fields(f) {
@@ -1242,22 +1251,37 @@ impl App {
     }
 
     /// Cambia el Java de conector (ajuste guardado) y vuelve a probar.
-    fn apply_auto_java(&mut self, ctx: &Context) {
+    fn apply_auto_java(&mut self, _ctx: &Context) {
         let Some(home) = self.auto.switch_java.take() else { return };
-        self.settings.java = home.clone();
-        self.settings_edit.java = home;
-        if let Err(e) = self.settings.save() {
-            self.status = tf!("No se pudieron guardar los ajustes: {e}", e = e);
+        // El Java queda en la conexión (no cambia el de Ajustes ni el de las demás).
+        if let Some(f) = &mut self.form {
+            f.conn.java = home;
         }
-        self.disconnect();
-        self.bridge = new_bridge(ctx, &self.settings);
-        self.java = None;
-        self.java_ok = bridge::java_available(&self.settings.java);
-        self.pending.clear();
         self.run_test();
     }
 
+    /// Java de una conexión: el suyo o el de Ajustes.
+    fn java_of(&self, c: &Conn) -> String {
+        if c.java.trim().is_empty() { self.settings.java.clone() } else { c.java.trim().to_owned() }
+    }
+
+    /// Arranca el auxiliar con `java` si el que corre usa otro (cada conexión puede llevar el suyo).
+    fn ensure_java(&mut self, java: String) {
+        if bridge::java_path(&java) == bridge::java_path(&self.bridge_java) {
+            return;
+        }
+        self.disconnect();
+        let s = Settings { java: java.clone(), ..self.settings.clone() };
+        self.bridge = new_bridge(&self.egui_ctx, &s);
+        self.java_ok = bridge::java_available(&java);
+        self.bridge_java = java;
+        self.java = None;
+        self.pending.clear();
+    }
+
     fn connect(&mut self) {
+        let Some(java) = self.form.as_ref().map(|f| self.java_of(&f.built())) else { return };
+        self.ensure_java(java);
         let Some(f) = &self.form else { return };
         let fields = match self.request_fields(f) {
             Ok(x) => x,
@@ -2362,6 +2386,14 @@ impl App {
                     }
                     None => self.status = tf!("✖ En {ruta} no hay un Java (falta bin\\java).", ruta = p.display().to_string()),
                 },
+                Picked::ConnJava(p) => match crate::javas::home_of(&p) {
+                    Some(h) => {
+                        if let Some(f) = &mut self.form {
+                            f.conn.java = h.display().to_string();
+                        }
+                    }
+                    None => self.status = tf!("✖ En {ruta} no hay un Java (falta bin\\java).", ruta = p.display().to_string()),
+                },
                 Picked::AllResults(f) => {
                     let text = results_text(&self.console.tabs, &self.console.log);
                     self.status = match std::fs::write(&f, text) {
@@ -2426,6 +2458,8 @@ impl App {
             self.java_dl = None;
             self.java_ok = true;
             self.bridge = new_bridge(ctx, &self.settings);
+        self.bridge_java = self.settings.java.clone();
+            self.bridge_java = self.settings.java.clone();
             self.java = None;
             self.pending.clear();
             self.status = tf!("Java portátil listo: {ruta}", ruta = path);
@@ -2541,6 +2575,8 @@ impl App {
         if java_changed {
             self.disconnect();
             self.bridge = new_bridge(ctx, &self.settings);
+        self.bridge_java = self.settings.java.clone();
+            self.bridge_java = self.settings.java.clone();
             self.java = None;
             self.java_ok = bridge::java_available(&self.settings.java);
             self.pending.clear();
@@ -2779,6 +2815,20 @@ impl App {
         let catalog = self.catalog.dir.clone();
         let has_key = self.key.is_some();
         let driver_dl = self.driver_dl.as_ref().map(|(s, _)| s.lock().unwrap().clone());
+        // Java para elegir por conexión: los del kit y los del equipo.
+        if !self.javas_started {
+            self.start_javas_scan(&ctx);
+        }
+        let (kit_javas, kit_jars) = self.kit_contents();
+        let mut java_opts: Vec<(String, String)> = kit_javas.iter().map(|j| (j.home.display().to_string(), j.label())).collect();
+        for j in self.javas.lock().unwrap().clone().unwrap_or_default() {
+            let h = j.home.display().to_string();
+            if j.major().is_some() && !java_opts.iter().any(|(x, _)| *x == h) {
+                java_opts.push((h, j.label()));
+            }
+        }
+        let global_java = crate::javas::home_of(&bridge::java_path(&self.settings.java)).map(|h| crate::javas::describe(&h, "").label()).unwrap_or_else(|| t!("JAVA_HOME o PATH").to_owned());
+        let mut pick_java = false;
         let Some(f) = &mut self.form else {
             ui.centered_and_justified(|ui| ui.weak(t!("Elige una conexión en el panel lateral para ver sus datos, o crea una con «Nueva».")));
             return;
@@ -2788,12 +2838,12 @@ impl App {
         }
         // Ancho de los campos: lo que queda tras la columna de etiquetas (máx. 760).
         let w = (ui.available_width() - 150.0).clamp(200.0, 760.0);
-        Grid::new("form").num_columns(2).spacing([10.0, 6.0]).min_col_width(130.0).show(ui, |ui| {
+        let grid = |id: &'static str| Grid::new(id).num_columns(2).spacing([10.0, 8.0]).min_col_width(120.0);
+        // Lo esencial (casi siempre basta con URL, usuario y contraseña).
+        crate::estilo::tarjeta(ui, t!("Conexión"), |ui| {
+            grid("form").show(ui, |ui| {
             form_label(ui, t!("Nombre"));
             ui.add(TextEdit::singleline(&mut f.conn.name).desired_width(w));
-            ui.end_row();
-            form_label(ui, t!("Grupo"));
-            ui.add(TextEdit::singleline(&mut f.conn.group).hint_text(t!("p. ej. Producción")).desired_width(w));
             ui.end_row();
             form_label(ui, t!("Tipo"));
             ui.horizontal(|ui| {
@@ -2904,22 +2954,7 @@ impl App {
                 ui.colored_label(ORANGE, t!("Para compartirla cifrada hace falta la frase común (Ajustes)."));
                 ui.end_row();
             }
-            form_label(ui, t!("Clase del driver"));
-            ui.add(TextEdit::singleline(&mut f.conn.driver).font(TextStyle::Monospace).hint_text(t!("vacío = la busca en los jar según la URL")).desired_width(w));
-            ui.end_row();
-            form_label(ui, t!("Jar del driver")).on_hover_text(t!("Uno por línea: archivos o carpetas, relativos al catálogo. Vacío = carpeta «drivers» del catálogo."));
-            ui.horizontal_top(|ui| {
-                ui.add(TextEdit::multiline(&mut f.jars).font(TextStyle::Monospace).hint_text(t!("vacío = <catálogo>/drivers")).desired_rows(2).desired_width((w - 90.0).max(120.0)));
-                ui.vertical(|ui| {
-                    if ui.button(t!("Añadir…")).clicked() {
-                        pick_jar = true;
-                    }
-                    if ui.add(IconButton::new(Icon::Open, Tone::File)).on_hover_text(t!("Abrir la carpeta de drivers descargados")).clicked() {
-                        open_drivers = true;
-                    }
-                });
             });
-            ui.end_row();
             // ¿Hay jar? Si no, ofrecer descargarlo de Maven Central.
             let jars = f.built().jar_paths(&catalog);
             let missing: Vec<_> = jars.iter().filter(|p| !p.is_file()).collect();
@@ -2930,8 +2965,8 @@ impl App {
                 !jars.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(h)))
             });
             if jars.is_empty() || !missing.is_empty() || other {
-                ui.label("");
-                ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     let msg = if jars.is_empty() {
                         t!("⚠ No hay jar del driver.").to_owned()
                     } else if !missing.is_empty() {
@@ -2959,9 +2994,90 @@ impl App {
                         }
                     }
                 });
-                ui.end_row();
             }
+        });
+        // Lo demás, plegado, con un resumen de lo que tiene.
+        let java_sum = if f.conn.java.trim().is_empty() {
+            t!("Java de Ajustes").to_owned()
+        } else {
+            java_opts.iter().find(|(h, _)| *h == f.conn.java.trim()).map(|(_, l)| l.clone()).unwrap_or_else(|| f.conn.java.clone())
+        };
+        let jar_sum = if f.jars.trim().is_empty() {
+            t!("drivers del catálogo").to_owned()
+        } else {
+            f.jars.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim().rsplit(['/', '\\']).next().unwrap_or(l).to_owned()).collect::<Vec<_>>().join(", ")
+        };
+        form_section(ui, "form-driver", t!("Driver y Java"), &format!("{jar_sum} · {java_sum}"), |ui| {
+            grid("form-driver-g").show(ui, |ui| {
+            form_label(ui, t!("Clase del driver"));
+            ui.add(TextEdit::singleline(&mut f.conn.driver).font(TextStyle::Monospace).hint_text(t!("vacío = la busca en los jar según la URL")).desired_width(w));
+            ui.end_row();
+            form_label(ui, t!("Jar del driver")).on_hover_text(t!("Uno por línea: archivos o carpetas, relativos al catálogo. Vacío = carpeta «drivers» del catálogo."));
+            ui.vertical(|ui| {
+                ui.add(TextEdit::multiline(&mut f.jars).font(TextStyle::Monospace).hint_text(t!("vacío = <catálogo>/drivers")).desired_rows(2).desired_width(w));
+                ui.horizontal(|ui| {
+                    if ui.button(t!("Añadir…")).clicked() {
+                        pick_jar = true;
+                    }
+                    if ui.add(IconButton::new(Icon::Open, Tone::File)).on_hover_text(t!("Abrir la carpeta de drivers descargados")).clicked() {
+                        open_drivers = true;
+                    }
+                    let mine = crate::matriz::jars_for(&f.conn.url, &kit_jars);
+                    if !mine.is_empty() {
+                        ui.menu_button(t!("Del kit ⏷"), |ui| {
+                            for i in mine {
+                                if ui.button(crate::matriz::name(&kit_jars[i])).on_hover_text(kit_jars[i].display().to_string()).clicked() {
+                                    f.jars = kit_jars[i].display().to_string();
+                                    f.conn.driver.clear();
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            ui.end_row();
+            form_label(ui, "Java").on_hover_text(t!("Java con el que se conecta. «El de Ajustes» = el de todas; al conectar, conector arranca el que haga falta."));
+            ui.horizontal(|ui| {
+                let cur = f.conn.java.trim().to_owned();
+                let global = tf!("El de Ajustes ({java})", java = global_java);
+                let text = if cur.is_empty() { global.clone() } else { java_opts.iter().find(|(h, _)| *h == cur).map(|(_, l)| l.clone()).unwrap_or_else(|| cur.clone()) };
+                ComboBox::from_id_salt("java_conexion").selected_text(text).width((w - 90.0).max(160.0)).show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_empty(), &global).clicked() {
+                        f.conn.java.clear();
+                    }
+                    for (h, l) in &java_opts {
+                        if ui.selectable_label(cur == *h, l).on_hover_text(h).clicked() {
+                            f.conn.java = h.clone();
+                        }
+                    }
+                });
+                if ui.button(t!("Elegir…")).clicked() {
+                    pick_java = true;
+                }
+            });
+            ui.end_row();
+            });
+        });
+        let net_sum = {
+            let template = template_for(&f.conn.url);
+            let choices = template.map(tls_choices).unwrap_or(&[]);
+            let mut v: Vec<String> = Vec::new();
+            if let Some(i) = choices.iter().position(|(_, ps)| ps.iter().all(|(k, val)| conn_param(&f.conn.url, &f.props, k).as_deref().map(str::to_lowercase) == val.map(str::to_lowercase))) {
+                v.push(crate::i18n::tr(choices[i].0).to_owned());
+            }
+            if f.conn.legacy_tls {
+                v.push(t!("servidor antiguo").to_owned());
+            }
+            if !f.conn.ssh.trim().is_empty() {
+                v.push(tf!("SSH {destino}", destino = f.conn.ssh.trim()));
+            }
+            v.join(" · ")
+        };
+        form_section(ui, "form-red", t!("Cifrado y red"), &net_sum, |ui| {
+            grid("form-red-g").show(ui, |ui| {
             // Cifrado y servidores antiguos (TLS 1.0/1.1).
+            let template = template_for(&f.conn.url);
             let choices = template.map(tls_choices).unwrap_or(&[]);
             form_label(ui, t!("Cifrado (TLS)")).on_hover_text(t!("Cómo cifra la conexión el driver. Cambia los parámetros de la URL o de «Propiedades» (se ven abajo)."));
             ui.horizontal(|ui| {
@@ -2997,6 +3113,28 @@ impl App {
                 });
                 ui.end_row();
             }
+            });
+        });
+        let more_sum = {
+            let mut v: Vec<String> = Vec::new();
+            if !f.conn.group.trim().is_empty() {
+                v.push(f.conn.group.trim().to_owned());
+            }
+            let props = f.props.lines().filter(|l| !l.trim().is_empty()).count();
+            if props > 0 {
+                v.push(tf!("{n} propiedades", n = props));
+            }
+            v.push(tf!("espera {s} s", s = f.conn.timeout));
+            if !f.conn.notes.trim().is_empty() {
+                v.push(t!("notas").to_owned());
+            }
+            v.join(" · ")
+        };
+        form_section(ui, "form-mas", t!("Más opciones"), &more_sum, |ui| {
+            grid("form-mas-g").show(ui, |ui| {
+            form_label(ui, t!("Grupo"));
+            ui.add(TextEdit::singleline(&mut f.conn.group).hint_text(t!("p. ej. Producción")).desired_width(w));
+            ui.end_row();
             form_label(ui, t!("Propiedades"));
             ui.add(TextEdit::multiline(&mut f.props).font(TextStyle::Monospace).hint_text(t!("clave=valor, una por línea")).desired_rows(2).desired_width(w));
             ui.end_row();
@@ -3006,9 +3144,20 @@ impl App {
             form_label(ui, t!("Notas"));
             ui.add(TextEdit::multiline(&mut f.conn.notes).desired_rows(1).desired_width(w));
             ui.end_row();
+            });
         });
         if pick_jar {
             self.pick(&ctx, false);
+        }
+        if pick_java {
+            let tx = self.dialog.0.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                if let Some(p) = rfd::FileDialog::new().set_title(t!("Carpeta del JDK o JRE")).pick_folder() {
+                    let _ = tx.send(Picked::ConnJava(p));
+                    ctx.request_repaint();
+                }
+            });
         }
         if pick_db {
             self.pick_db_file(&ctx);
@@ -4686,6 +4835,20 @@ fn section_title(ui: &mut Ui, text: &str) -> Response {
 }
 
 /// Etiqueta de un campo de formulario (algo más suave que el texto).
+/// Sección plegable de los datos de la conexión: título y, en gris, un resumen de lo que tiene.
+fn form_section(ui: &mut Ui, id: &str, title: &str, summary: &str, body: impl FnOnce(&mut Ui)) {
+    crate::estilo::tarjeta(ui, "", |ui| {
+        let pal = Paleta::de(ui);
+        let mut job = text::LayoutJob::default();
+        job.append(title, 0.0, TextFormat { font_id: TextStyle::Body.resolve(ui.style()), color: pal.texto, valign: Align::Center, ..Default::default() });
+        if !summary.is_empty() {
+            job.append(summary, 10.0, TextFormat { font_id: TextStyle::Small.resolve(ui.style()), color: pal.apagado, valign: Align::Center, ..Default::default() });
+        }
+        // Pruebas: CONECTOR_SECCIONES=1 las abre todas.
+        CollapsingHeader::new(job).id_salt(id).default_open(std::env::var_os("CONECTOR_SECCIONES").is_some()).show_unindented(ui, body);
+    });
+}
+
 fn form_label(ui: &mut Ui, text: &str) -> Response {
     let p = Paleta::de(ui);
     ui.label(RichText::new(text).color(p.texto.lerp_to_gamma(p.apagado, 0.45)))

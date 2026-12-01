@@ -41,6 +41,8 @@ pub struct Conn {
     pub ssh_opts: String,
     /// Servidor antiguo: permitir TLS 1.0/1.1 y cifrados viejos (ver `bridge`).
     pub legacy_tls: bool,
+    /// Java propio de esta conexión (carpeta o bin/java); vacío = el de Ajustes.
+    pub java: String,
 }
 
 impl Conn {
@@ -63,6 +65,7 @@ impl Conn {
         kv("url", &self.url);
         kv("usuario", &self.user);
         kv("driver", &self.driver);
+        kv("java", &self.java);
         for j in &self.jars {
             kv("jar", j);
         }
@@ -101,6 +104,7 @@ impl Conn {
                 "url" => c.url = v,
                 "usuario" => c.user = v,
                 "driver" => c.driver = v,
+                "java" => c.java = v,
                 "jar" => c.jars.push(v),
                 "timeout" => c.timeout = v.trim().parse().unwrap_or(15),
                 "notas" => c.notes = v,
@@ -713,6 +717,7 @@ mod tests {
             ssh_dest: "db.interna:5432".into(),
             ssh_opts: "-o ProxyJump=otro".into(),
             legacy_tls: true,
+            java: "C:\\java\\jdk8".into(),
         };
         assert_eq!(Conn::from_text("x", &c.to_text()), c);
     }

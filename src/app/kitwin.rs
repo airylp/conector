@@ -38,6 +38,8 @@ pub(super) struct KitWin {
     picked: Arc<Mutex<Option<PathBuf>>>,
     run: Option<Arc<Mutex<Run>>>,
     pub stop: Arc<AtomicBool>,
+    /// Contenido del kit para el formulario (ver `kit_contents`).
+    cache: Option<(Instant, Vec<crate::javas::Found>, Vec<PathBuf>)>,
 }
 
 impl Default for KitWin {
@@ -56,12 +58,14 @@ impl Default for KitWin {
             picked: Arc::default(),
             run: None,
             stop: Arc::default(),
+            cache: None,
         }
     }
 }
 
 impl KitWin {
     fn reload(&mut self) {
+        self.cache = None;
         self.dir = kit::location();
         let d = self.dir.clone().unwrap_or_default();
         self.javas = if self.dir.is_some() { matriz::find_javas(&d.join("javas")).len() } else { 0 };
@@ -214,30 +218,32 @@ impl App {
     }
 
     /// Usa la combinación (driver, Java y ajustes) en la conexión del formulario y la prueba.
+    /// El Java queda en la conexión (no cambia el de Ajustes).
     fn kit_use(&mut self, java: &crate::javas::Found, jar: &std::path::Path, changes: &[crate::autoajuste::Change]) {
         let Some(f) = &mut self.form else { return };
         f.jars = jar.display().to_string();
         f.conn.driver.clear();
-        let mut new_java = None;
         for c in changes {
-            if let Some(h) = apply_to_form(f, c) {
-                new_java = Some(h);
-            }
+            apply_to_form(f, c);
         }
-        let current = crate::javas::home_of(&bridge::java_path(&self.settings.java));
-        if current.as_deref() != Some(java.home.as_path()) {
-            new_java = Some(java.home.display().to_string());
-        }
+        f.conn.java = java.home.display().to_string();
         self.show_form = true;
-        match new_java {
-            // Al cambiar de Java (ajustes) se prueba sola (`apply_auto_java`).
-            Some(h) => {
-                self.auto = AutoTest { conn: f.conn.id.clone(), ..Default::default() };
-                self.auto.switch_java = Some(h);
-            }
-            None => self.test(),
-        }
+        self.test();
         self.avisos.info(&tf!("Conexión ajustada: {driver} con {java}. Guárdala si conecta.", driver = matriz::name(jar), java = java.label()));
+    }
+
+    /// Java y drivers del kit (releídos cada 10 s como mucho: se usan al dibujar el formulario).
+    pub(super) fn kit_contents(&mut self) -> (Vec<crate::javas::Found>, Vec<PathBuf>) {
+        let fresh = self.kit.cache.as_ref().is_some_and(|(t, _, _)| t.elapsed() < Duration::from_secs(10));
+        if !fresh {
+            let (j, d) = match kit::location() {
+                Some(d) => (matriz::find_javas(&d.join("javas")), matriz::find_jars(&d.join("drivers"))),
+                None => (Vec::new(), Vec::new()),
+            };
+            self.kit.cache = Some((Instant::now(), j, d));
+        }
+        let (_, j, d) = self.kit.cache.as_ref().unwrap();
+        (j.clone(), d.clone())
     }
 
     pub(super) fn kit_window(&mut self, ctx: &Context) {
@@ -358,7 +364,9 @@ impl App {
             let done = r.cells.len();
             let ok = r.cells.iter().filter(|c| c.ok == Some(true)).count();
             let tried = r.cells.iter().filter(|c| c.ok.is_some()).count();
-            if !r.finished {
+            if r.cells.iter().any(|c| c.auth) {
+                crate::estilo::alerta(ui, crate::estilo::Tipo::Error, t!("Usuario o contraseña incorrectos: se detuvo para no bloquear la cuenta. Corrígelos y vuelve a probar."));
+            } else if !r.finished {
                 ui.label(tf!("Probando {n} de {total}…", n = done, total = r.total));
                 crate::estilo::barra_progreso(ui, Some(done as f32 / r.total as f32), ui.visuals().selection.bg_fill);
             } else {

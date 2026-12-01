@@ -319,9 +319,12 @@ fn cli_test(id: &str, fix: bool, keep: bool) -> ExitCode {
     let secrets = store::Secrets::load();
     let pass = std::env::var("CONECTOR_CLAVE").ok().or_else(|| secrets.password_for(&e.conn, &cat.dir)).unwrap_or_default();
     let mut conn = e.conn.clone();
+    // La conexión puede llevar su propio Java.
+    if !conn.java.trim().is_empty() {
+        s.java = conn.java.trim().to_owned();
+    }
     let mut tried: Vec<&'static str> = Vec::new();
     let mut applied: Vec<String> = Vec::new();
-    let mut java_changed = false;
     let new_bridge = |s: &store::Settings| bridge::Bridge::new(bridge::Config { java: s.java.clone(), jvm_opts: s.jvm.clone() }, std::sync::Arc::new(|| {}));
     let mut b = new_bridge(&s);
     loop {
@@ -341,17 +344,14 @@ fn cli_test(id: &str, fix: bool, keep: bool) -> ExitCode {
                     Ok(_) => println!("guardada\tsí"),
                     Err(err) => println!("guardada\tno: {err:?}"),
                 }
-                if java_changed {
-                    let _ = s.save();
-                }
             }
             return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
         };
         tried.push(f.key);
         for c in &f.changes {
             if let autoajuste::Change::Java(home, _) = c {
+                // Queda en la conexión (`apply`), no en los ajustes.
                 s.java = home.clone();
-                java_changed = true;
                 b = new_bridge(&s);
             }
             autoajuste::apply(&mut conn, c);
