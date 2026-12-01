@@ -499,7 +499,8 @@ Conexión ajustada: {driver} con {java}. Guárdala si conecta.	Connection adjust
 Descargar…	Download…	Télécharger…
 Detener	Stop	Arrêter
 Incluir los Java de este equipo	Include this computer's Java	Inclure les Java de cet ordinateur
-Java portátiles (Temurin) y drivers de SQL Server y MySQL, verificados	Portable Java (Temurin) and SQL Server and MySQL drivers, verified	Java portables (Temurin) et pilotes SQL Server et MySQL, vérifiés
+Java portátiles y varias versiones de driver de las bases marcadas, verificados; lo que ya está no se vuelve a bajar	Portable Java and several driver versions for the checked databases, verified; what is already there is not downloaded again	Java portables et plusieurs versions de pilote des bases cochées, vérifiés ; ce qui est déjà là n'est pas retéléchargé
+Drivers:	Drivers:	Pilotes :
 Java:	Java:	Java :
 Kit	Kit	Kit
 Kit de pruebas	Test kit	Kit de test
@@ -533,3 +534,15 @@ espera {s} s	timeout {s} s	délai {s} s
 notas	notes	notes
 servidor antiguo	old server	ancien serveur
 {n} propiedades	{n} properties	{n} propriétés
+Contenido	Contents	Contenu
+Mostrar en el explorador	Show in file manager	Afficher dans le gestionnaire de fichiers
+Otros	Others	Autres
+Por ejemplo el conector-kit de GitHub: se descomprime y se usa	For example the conector-kit from GitHub: it is unpacked and used	Par exemple le conector-kit de GitHub : il est décompressé et utilisé
+Quitado del disco: {ruta}	Removed from disk: {ruta}	Supprimé du disque : {ruta}
+Un kit copiado a mano (carpeta con javas y drivers)	A kit copied by hand (folder with javas and drivers)	Un kit copié à la main (dossier avec javas et drivers)
+Usar otra carpeta…	Use another folder…	Utiliser un autre dossier…
+Usar un zip…	Use a zip…	Utiliser un zip…
+Ver y quitar Java y drivers del disco	See and remove Java and drivers from disk	Voir et supprimer Java et pilotes du disque
+¿Borrar?	Delete?	Supprimer ?
+✖ No se pudo borrar {ruta}: {e}	✖ Could not delete {ruta}: {e}	✖ Impossible de supprimer {ruta} : {e}
+Sin guardar: clic para seguir editando	Not saved: click to keep editing	Non enregistrée : cliquez pour continuer à modifier

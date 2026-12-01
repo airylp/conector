@@ -1,5 +1,5 @@
-//! Kit de pruebas dentro de la aplicación: Java portátiles y drivers de
-//! SQL Server y MySQL en una carpeta (`javas/`, `drivers/`). Se descarga desde
+//! Kit de pruebas dentro de la aplicación: Java portátiles y drivers (varias
+//! versiones por base) en una carpeta (`javas/`, `drivers/`). Se descarga desde
 //! la aplicación o, en un equipo sin internet, se lee de una carpeta o de un zip
 //! copiado a mano (el `conector-kit-…-windows.zip` de GitHub, o la carpeta que
 //! esta misma ventana descargó en otro equipo). Lo prueba `matriz`.
@@ -8,10 +8,79 @@ use std::path::{Path, PathBuf};
 
 /// Java que se ofrecen (mayores).
 pub const JAVAS: [u32; 5] = [8, 11, 17, 21, 25];
-/// Drivers de SQL Server: uno por versión mayor (jre8 sirve desde Java 8).
-const MSSQL: [&str; 10] = ["6.4.0.jre8", "7.4.1.jre8", "8.4.1.jre8", "9.4.1.jre8", "10.2.3.jre8", "11.2.3.jre8", "12.10.2.jre8", "12.10.2.jre11", "13.6.3.jre8", "13.6.3.jre11"];
-/// MySQL: 5.1 (servidores 5.x), 8.0, 8.4 y la última publicada.
-const MYSQL: [(&str, &str, &str); 3] = [("mysql", "mysql-connector-java", "5.1.49"), ("com.mysql", "mysql-connector-j", "8.0.33"), ("com.mysql", "mysql-connector-j", "8.4.0")];
+/// Drivers por base: (plantilla, grupo, artefacto, versiones). Cada versión es
+/// exacta, un prefijo que acaba en «.» (la última estable que empiece así) o «*»
+/// (la última estable). Varias por base: los servidores viejos piden drivers viejos.
+const DRIVERS: &[(&str, &str, &str, &[&str])] = &[
+    // SQL Server: una por versión mayor (jre8 sirve desde Java 8; probadas en el laboratorio).
+    ("SQL Server", "com.microsoft.sqlserver", "mssql-jdbc", &["6.4.0.jre8", "7.4.1.jre8", "8.4.1.jre8", "9.4.1.jre8", "10.2.3.jre8", "11.2.3.jre8", "12.10.2.jre8", "12.10.2.jre11", "13.6.3.jre8", "13.6.3.jre11"]),
+    // MySQL: 5.1 (servidores 5.x), 8.0, 8.4 y la última.
+    ("MySQL", "mysql", "mysql-connector-java", &["5.1.49"]),
+    ("MySQL", "com.mysql", "mysql-connector-j", &["8.0.33", "8.4.0", "*"]),
+    // MariaDB: 2.x (Java 8, servidores viejos), 3.x y la última.
+    ("MariaDB", "org.mariadb.jdbc", "mariadb-java-client", &["2.", "3.", "*"]),
+    // PostgreSQL: 42.2 (servidores 8.x/9.x) y la última.
+    ("PostgreSQL", "org.postgresql", "postgresql", &["42.2.", "*"]),
+    // Oracle: ojdbc6 (Java 6+, Oracle 11g), ojdbc8 19 y última, ojdbc11 última.
+    ("Oracle", "com.oracle.database.jdbc", "ojdbc6", &["11.2.0.4"]),
+    ("Oracle", "com.oracle.database.jdbc", "ojdbc8", &["19.", "*"]),
+    ("Oracle", "com.oracle.database.jdbc", "ojdbc11", &["*"]),
+];
+
+/// Bases con drivers en el kit (las demás plantillas: la última versión de su driver).
+pub fn bases() -> Vec<&'static str> {
+    crate::app::TEMPLATES.iter().map(|t| t.0).filter(|t| DRIVERS.iter().any(|d| d.0 == *t) || crate::javadl::maven_coords(t).is_some()).collect()
+}
+
+/// Última versión estable que empieza por `prefix` (sin variantes .jre6/.jre7 de PostgreSQL).
+fn pick_prefix(meta: &str, prefix: &str) -> Option<String> {
+    let key = |v: &str| v.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let unstable = ["preview", "alpha", "beta", "rc", "snapshot", "-m", "jre6", "jre7"];
+    meta.split("<version>")
+        .skip(1)
+        .filter_map(|x| x.split("</version>").next())
+        .map(str::trim)
+        .filter(|v| v.starts_with(prefix) && !unstable.iter().any(|u| v.to_ascii_lowercase().contains(u)))
+        .max_by(|a, b| key(a).cmp(&key(b)))
+        .map(String::from)
+}
+
+/// Jar a bajar para `bases`: (grupo, artefacto, versión) y los avisos de lo que no se resolvió.
+fn jars_for_bases(bases: &[&str]) -> (Vec<(String, String, String)>, Vec<String>) {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut failed = Vec::new();
+    let mut specs: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+    for b in bases {
+        let mine: Vec<_> = DRIVERS.iter().filter(|d| d.0 == *b).collect();
+        if mine.is_empty() {
+            if let Some((g, a)) = crate::javadl::maven_coords(b) {
+                specs.push((g, a, vec!["*"]));
+            }
+        }
+        for d in mine {
+            specs.push((d.1, d.2, d.3.to_vec()));
+        }
+    }
+    for (g, a, versions) in specs {
+        let needs_meta = versions.iter().any(|v| *v == "*" || v.ends_with('.'));
+        let meta = if needs_meta { crate::descarga::texto(&format!("https://repo1.maven.org/maven2/{}/{a}/maven-metadata.xml", g.replace('.', "/")), None).ok() } else { None };
+        for v in versions {
+            let resolved = if v == "*" {
+                meta.as_deref().and_then(|m| crate::javadl::pick_version(m, a, None))
+            } else if v.ends_with('.') {
+                meta.as_deref().and_then(|m| pick_prefix(m, v))
+            } else {
+                Some(v.to_owned())
+            };
+            match resolved {
+                Some(r) if !out.iter().any(|(_, x, y)| x == a && *y == r) => out.push((g.to_owned(), a.to_owned(), r)),
+                Some(_) => {}
+                None => failed.push(format!("{a} {v}: no se pudo saber la versión (¿sin acceso a Maven Central?)")),
+            }
+        }
+    }
+    (out, failed)
+}
 
 fn saved_file() -> Option<PathBuf> {
     Some(crate::store::config_dir()?.join("kit.txt"))
@@ -85,7 +154,7 @@ fn file_hash<D: sha2::Digest>(p: &Path) -> Result<String, String> {
 }
 
 /// Descarga con avance («nombre · 42 %») a un temporal; lo verifica con `check` y lo deja en `dest`.
-fn fetch_checked(url: &str, dest: &Path, what: &str, progress: &dyn Fn(String), check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+fn fetch_checked(url: &str, dest: &Path, what: &str, progress: &(dyn Fn(String) + Sync), check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let tmp = dest.with_extension("parte");
     let mut last = String::new();
     let r = crate::descarga::a_archivo(url, &tmp, &mut |done, total| {
@@ -177,7 +246,7 @@ fn temurin_github(v: u32, os: &str, arch: &str) -> Result<(String, String, Strin
     Ok((link.rsplit('/').next().unwrap_or("jre").to_owned(), link, sum))
 }
 
-fn download_java(dir: &Path, v: u32, progress: &dyn Fn(String)) -> Result<(), String> {
+fn download_java(dir: &Path, v: u32, progress: &(dyn Fn(String) + Sync)) -> Result<(), String> {
     progress(format!("Java {v}: buscando…"));
     let (name, link, sum) = jre_asset(v)?;
     let javas = dir.join("javas");
@@ -196,7 +265,7 @@ fn download_java(dir: &Path, v: u32, progress: &dyn Fn(String)) -> Result<(), St
     r.map_err(|e| format!("Java {v}: no se pudo descomprimir: {e}"))
 }
 
-fn download_jar(dir: &Path, g: &str, a: &str, v: &str, progress: &dyn Fn(String)) -> Result<(), String> {
+fn download_jar(dir: &Path, g: &str, a: &str, v: &str, progress: &(dyn Fn(String) + Sync)) -> Result<(), String> {
     let drivers = dir.join("drivers");
     std::fs::create_dir_all(&drivers).map_err(|e| e.to_string())?;
     let file = format!("{a}-{v}.jar");
@@ -212,35 +281,71 @@ fn download_jar(dir: &Path, g: &str, a: &str, v: &str, progress: &dyn Fn(String)
     })
 }
 
-/// Descarga a `dir` los Java `javas` y los drivers de SQL Server y MySQL.
-/// Sigue aunque falle alguno; devuelve el resumen o error si no bajó nada.
-pub fn download(dir: &Path, javas: &[u32], progress: &dyn Fn(String)) -> Result<String, String> {
-    let mut ok = (0, 0);
-    let mut failed: Vec<String> = Vec::new();
-    let mut jars: Vec<(String, String, String)> = MSSQL.iter().map(|v| ("com.microsoft.sqlserver".into(), "mssql-jdbc".into(), (*v).into())).collect();
-    jars.extend(MYSQL.iter().map(|(g, a, v)| ((*g).into(), (*a).into(), (*v).into())));
-    match crate::descarga::texto("https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/maven-metadata.xml", None).ok().and_then(|m| crate::javadl::pick_version(&m, "mysql-connector-j", None)) {
-        Some(v) if !jars.iter().any(|j| j.2 == v) => jars.push(("com.mysql".into(), "mysql-connector-j".into(), v)),
-        Some(_) => {}
-        None => failed.push("MySQL Connector/J: no se pudo saber la última versión".into()),
+/// Descarga a `dir` los Java `javas` y los drivers de `bases`, varios a la vez.
+/// Lo que ya está no se vuelve a bajar. Sigue aunque falle alguno; devuelve el
+/// resumen, o error si no quedó nada.
+pub fn download(dir: &Path, javas: &[u32], bases: &[&str], progress: &(dyn Fn(String) + Sync)) -> Result<String, String> {
+    enum Item {
+        Jar(String, String, String),
+        Java(u32),
     }
-    for (g, a, v) in &jars {
-        match download_jar(dir, g, a, v, progress) {
-            Ok(()) => ok.1 += 1,
-            Err(e) => failed.push(e),
-        }
-    }
+    progress("Buscando versiones…".into());
+    let (jars, mut failed) = jars_for_bases(bases);
+    let mut items: Vec<Item> = Vec::new();
+    let mut already = 0;
     for &v in javas {
-        match download_java(dir, v, progress) {
-            Ok(()) => ok.0 += 1,
-            Err(e) => failed.push(e),
+        // Ya descargado (y con un Java dentro): no se repite.
+        if crate::matriz::find_javas(&dir.join("javas").join(format!("java{v}"))).is_empty() && !dir.join("javas").join(format!("java{v}")).join("bin").is_dir() {
+            items.push(Item::Java(v));
+        } else {
+            already += 1;
         }
     }
-    if ok == (0, 0) {
+    for (g, a, v) in jars {
+        if dir.join("drivers").join(format!("{a}-{v}.jar")).is_file() {
+            already += 1;
+        } else {
+            items.push(Item::Jar(g, a, v));
+        }
+    }
+    let total = items.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let ok = std::sync::Mutex::new((0usize, 0usize));
+    let errors = std::sync::Mutex::new(Vec::<String>::new());
+    let queue = std::sync::Mutex::new(items.into_iter());
+    // Varias descargas a la vez (los Java son grandes: no más de 4 en total).
+    let report = |what: &str| progress(format!("{} de {total} listos · {what}", done.load(std::sync::atomic::Ordering::Relaxed)));
+    std::thread::scope(|sc| {
+        for _ in 0..total.clamp(1, 4) {
+            sc.spawn(|| {
+                loop {
+                    let Some(item) = queue.lock().unwrap().next() else { break };
+                    let (r, java) = match &item {
+                        Item::Jar(g, a, v) => (download_jar(dir, g, a, v, &|m| report(&m)), false),
+                        Item::Java(v) => (download_java(dir, *v, &|m| report(&m)), true),
+                    };
+                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    match r {
+                        Ok(()) => {
+                            let mut o = ok.lock().unwrap();
+                            if java { o.0 += 1 } else { o.1 += 1 }
+                        }
+                        Err(e) => errors.lock().unwrap().push(e),
+                    }
+                }
+            });
+        }
+    });
+    failed.extend(errors.into_inner().unwrap());
+    let (nj, nd) = ok.into_inner().unwrap();
+    if nj + nd + already == 0 {
         return Err(failed.join("\n"));
     }
     remember(dir);
-    let mut msg = format!("{} Java y {} drivers en {}", ok.0, ok.1, dir.display());
+    let mut msg = format!("{nj} Java y {nd} drivers nuevos en {}", dir.display());
+    if already > 0 {
+        msg.push_str(&format!(" ({already} ya estaban)"));
+    }
     if !failed.is_empty() {
         msg.push_str("\nNo se pudieron bajar:\n");
         msg.push_str(&failed.join("\n"));
@@ -277,7 +382,7 @@ mod tests {
             return;
         }
         let d = std::env::temp_dir().join("kit-real");
-        let r = download(&d, &[8], &|m| eprintln!("{m}"));
+        let r = download(&d, &[8], &["PostgreSQL", "MariaDB"], &|m| eprintln!("{m}"));
         eprintln!("{r:?}");
         assert!(r.is_ok());
     }
@@ -305,5 +410,17 @@ mod pruebas_zulu {
         crate::javadl::extract(&a, &d.join("javas/java8")).unwrap();
         let out = std::process::Command::new("find").arg(d.join("javas")).args(["-maxdepth", "5", "-name", "release"]).output().unwrap();
         eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_versiones {
+    #[test]
+    fn prefijos() {
+        let m = "<version>42.2.28</version><version>42.2.29.jre7</version><version>42.2.29</version><version>42.7.15</version><version>3.0.2-rc</version>";
+        assert_eq!(super::pick_prefix(m, "42.2.").as_deref(), Some("42.2.29"));
+        assert_eq!(super::pick_prefix(m, "42.7.").as_deref(), Some("42.7.15"));
+        assert_eq!(super::pick_prefix(m, "3."), None);
+        assert!(super::bases().contains(&"PostgreSQL") && super::bases().contains(&"H2"));
     }
 }

@@ -171,7 +171,7 @@ pub fn maven_coords(template: &str) -> Option<(&'static str, &'static str)> {
         "SQL Server" => ("com.microsoft.sqlserver", "mssql-jdbc"),
         "DB2" => ("com.ibm.db2", "jcc"),
         "Firebird" => ("org.firebirdsql.jdbc", "jaybird"),
-        "H2 (memoria)" => ("com.h2database", "h2"),
+        "H2" | "H2 (memoria)" => ("com.h2database", "h2"),
         "SQLite" => ("org.xerial", "sqlite-jdbc"),
         _ => return None,
     })
@@ -188,7 +188,7 @@ pub fn jar_hint(template: &str) -> Option<&'static str> {
         "SQL Server" => "mssql",
         "DB2" => "jcc",
         "Firebird" => "jaybird",
-        "H2 (memoria)" => "h2",
+        "H2" | "H2 (memoria)" => "h2",
         "SQLite" => "sqlite",
         _ => return None,
     })

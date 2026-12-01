@@ -2707,7 +2707,11 @@ impl App {
         ScrollArea::both().id_salt("lista_conexiones").auto_shrink(false).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
             if let Some(n) = &new_unsaved {
-                let _ = crate::estilo::fila_lista(ui, true, RichText::new(format!("● {n}")).italics());
+                // Sin guardar: un clic vuelve a abrir sus datos (la ventana se pudo cerrar).
+                let r = crate::estilo::fila_lista(ui, true, RichText::new(format!("● {n}")).italics()).on_hover_text(t!("Sin guardar: clic para seguir editando"));
+                if r.clicked() || r.double_clicked() {
+                    details = true;
+                }
             }
             let mut group: Option<&str> = None;
             let mut toggle: Option<String> = None;
@@ -4554,7 +4558,12 @@ impl App {
             // CONECTOR_KIT=1 abre «Kit de pruebas» y prueba todas las combinaciones; =ver solo la abre.
             if let Ok(k) = std::env::var("CONECTOR_KIT") {
                 self.open_kit();
-                if k != "ver" {
+                // =contenido: además, la descarga y el contenido abiertos (capturas).
+                if k == "contenido" {
+                    self.kit.show_download = true;
+                    self.kit.show_contents = true;
+                }
+                if k != "ver" && k != "contenido" {
                     self.kit_start(ctx);
                 }
                 CAPTURE_WAIT.store(40, std::sync::atomic::Ordering::Relaxed);

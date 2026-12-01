@@ -23,21 +23,63 @@ pub(super) struct Run {
     unreachable: Option<String>,
 }
 
+/// Un Java o un driver del kit.
+pub(super) struct Item {
+    /// Grupo: «Java» o la base del driver.
+    group: String,
+    label: String,
+    /// Lo que se borra: la carpeta `javas/<x>` o el jar.
+    path: PathBuf,
+    size: u64,
+}
+
+fn dir_size(p: &std::path::Path) -> u64 {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return 0 };
+    if !m.is_dir() {
+        return m.len();
+    }
+    std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| dir_size(&e.path())).sum()
+}
+
+fn human(b: u64) -> String {
+    match b {
+        0..1_048_576 => format!("{} KB", b.div_ceil(1024)),
+        _ => format!("{:.1} MB", b as f64 / 1_048_576.0),
+    }
+}
+
+/// Base de un jar por su nombre (como los ve la matriz).
+fn base_of(jar: &std::path::Path) -> String {
+    let n = matriz::name(jar).to_lowercase();
+    if n.contains("sqljdbc") {
+        return "SQL Server".into();
+    }
+    super::TEMPLATES.iter().map(|t| t.0).find(|t| crate::javadl::jar_hint(t).is_some_and(|h| n.contains(h))).map_or_else(|| t!("Otros").to_owned(), str::to_owned)
+}
+
 pub(super) struct KitWin {
     pub open: bool,
     dir: Option<PathBuf>,
     javas: usize,
     jars: Vec<PathBuf>,
     want: [bool; 5],
+    /// Bases cuyos drivers se descargan (marcada la de la conexión).
+    bases: Vec<(&'static str, bool)>,
     system_javas: bool,
     fix: bool,
-    show_download: bool,
+    pub show_download: bool,
     job: Option<javadl::Shared>,
     /// El kit ya se volvió a leer tras terminar `job`.
     job_read: bool,
     picked: Arc<Mutex<Option<PathBuf>>>,
     run: Option<Arc<Mutex<Run>>>,
     pub stop: Arc<AtomicBool>,
+    /// Lo que hay en el kit (para gestionarlo: ver y borrar) y su tamaño total.
+    items: Vec<Item>,
+    total: u64,
+    pub show_contents: bool,
+    /// Elemento con el borrado pedido (segundo clic = borrar).
+    confirm: Option<PathBuf>,
     /// Contenido del kit para el formulario (ver `kit_contents`).
     cache: Option<(Instant, Vec<crate::javas::Found>, Vec<PathBuf>)>,
 }
@@ -50,6 +92,7 @@ impl Default for KitWin {
             javas: 0,
             jars: Vec::new(),
             want: [true; 5],
+            bases: Vec::new(),
             system_javas: true,
             fix: true,
             show_download: false,
@@ -59,6 +102,10 @@ impl Default for KitWin {
             run: None,
             stop: Arc::default(),
             cache: None,
+            items: Vec::new(),
+            total: 0,
+            show_contents: false,
+            confirm: None,
         }
     }
 }
@@ -68,8 +115,23 @@ impl KitWin {
         self.cache = None;
         self.dir = kit::location();
         let d = self.dir.clone().unwrap_or_default();
-        self.javas = if self.dir.is_some() { matriz::find_javas(&d.join("javas")).len() } else { 0 };
+        let javas = if self.dir.is_some() { matriz::find_javas(&d.join("javas")) } else { Vec::new() };
+        self.javas = javas.len();
         self.jars = if self.dir.is_some() { matriz::find_jars(&d.join("drivers")) } else { Vec::new() };
+        // Para gestionar: cada Java es su carpeta de primer nivel en javas/ (lo que se borra).
+        self.items.clear();
+        for j in &javas {
+            let top = j.home.strip_prefix(d.join("javas")).ok().and_then(|r| r.components().next()).map(|c| d.join("javas").join(c.as_os_str()));
+            if let Some(top) = top.filter(|t| !self.items.iter().any(|i| i.path == *t)) {
+                self.items.push(Item { group: "Java".into(), label: j.label(), size: dir_size(&top), path: top });
+            }
+        }
+        for p in &self.jars {
+            self.items.push(Item { group: base_of(p), label: matriz::name(p), size: dir_size(p), path: p.clone() });
+        }
+        self.items.sort_by(|a, b| (a.group != "Java", &a.group).cmp(&(b.group != "Java", &b.group)));
+        self.total = self.items.iter().map(|i| i.size).sum();
+        self.confirm = None;
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -98,6 +160,14 @@ impl App {
     pub(super) fn open_kit(&mut self) {
         self.kit.open = true;
         self.kit.reload();
+        // Solo los drivers de la base de esta conexión (se pueden marcar más).
+        let mine = self.form.as_ref().and_then(|f| template_for(&f.conn.url));
+        self.kit.bases = kit::bases().into_iter().map(|b| (b, Some(b) == mine)).collect();
+        if mine.is_none() {
+            for b in &mut self.kit.bases {
+                b.1 = matches!(b.0, "SQL Server" | "MySQL");
+            }
+        }
         self.kit.show_download = self.kit.dir.is_none();
     }
 
@@ -114,7 +184,7 @@ impl App {
         });
     }
 
-    fn kit_job(&mut self, ctx: &Context, work: impl FnOnce(&dyn Fn(String)) -> Result<String, String> + Send + 'static) {
+    fn kit_job(&mut self, ctx: &Context, work: impl FnOnce(&(dyn Fn(String) + Sync)) -> Result<String, String> + Send + 'static) {
         let st: javadl::Shared = Arc::new(Mutex::new(Job::Running(t!("Preparando…").to_owned())));
         self.kit.job = Some(st.clone());
         self.kit.job_read = false;
@@ -285,34 +355,89 @@ impl App {
                             if r.on_hover_text(t!("Abrir la carpeta")).clicked() {
                                 let _ = open_in_file_manager(d);
                             }
+                            if ui.add(IconButton::new(Icon::Open, Tone::File).label(t!("Mostrar en el explorador")).small()).clicked() {
+                                let _ = open_in_file_manager(d);
+                            }
                         });
                         let mine = matriz::jars_for(&url, &self.kit.jars).len();
-                        ui.label(tf!("{j} Java · {d} drivers ({m} para esta conexión)", j = self.kit.javas, d = self.kit.jars.len(), m = mine));
+                        ui.label(tf!("{j} Java · {d} drivers ({m} para esta conexión)", j = self.kit.javas, d = self.kit.jars.len(), m = mine).to_string() + &format!(" · {}", human(self.kit.total)));
                     }
                     None => {
                         ui.label(t!("No hay kit todavía: descárgalo o ábrelo de una carpeta o un zip."));
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!busy, IconButton::new(Icon::Open, Tone::File).label(t!("Abrir carpeta…"))).clicked() {
+                    if ui.add_enabled(!busy, IconButton::new(Icon::Open, Tone::File).label(t!("Usar otra carpeta…"))).on_hover_text(t!("Un kit copiado a mano (carpeta con javas y drivers)")).clicked() {
                         pick = Some(false);
                     }
-                    if ui.add_enabled(!busy, IconButton::new(Icon::Open, Tone::File).label(t!("Abrir zip…"))).clicked() {
+                    if ui.add_enabled(!busy, IconButton::new(Icon::Open, Tone::File).label(t!("Usar un zip…"))).on_hover_text(t!("Por ejemplo el conector-kit de GitHub: se descomprime y se usa")).clicked() {
                         pick = Some(true);
                     }
                     if ui.add(IconButton::new(Icon::Download, Tone::Live).label(t!("Descargar…")).selected(self.kit.show_download)).clicked() {
                         self.kit.show_download = !self.kit.show_download;
                     }
+                    if !self.kit.items.is_empty() && ui.add(IconButton::new(Icon::Detail, Tone::Neutral).label(t!("Contenido")).selected(self.kit.show_contents)).on_hover_text(t!("Ver y quitar Java y drivers del disco")).clicked() {
+                        self.kit.show_contents = !self.kit.show_contents;
+                    }
                 });
+                if self.kit.show_contents && !self.kit.items.is_empty() {
+                    ui.add_space(4.0);
+                    let mut delete: Option<PathBuf> = None;
+                    ScrollArea::vertical().id_salt("kit-contenido").max_height(240.0).show(ui, |ui| {
+                        let mut last = String::new();
+                        for it in &self.kit.items {
+                            if it.group != last {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(it.group.to_uppercase()).size(10.5).strong().color(Paleta::de(ui).apagado));
+                                last = it.group.clone();
+                            }
+                            ui.horizontal(|ui| {
+                                let asking = self.kit.confirm.as_ref() == Some(&it.path);
+                                let b = if asking { IconButton::new(Icon::Trash, Tone::Neutral).label(t!("¿Borrar?")) } else { IconButton::new(Icon::Trash, Tone::Neutral) };
+                                if ui.add_enabled(!busy, b.small()).on_hover_text(it.path.display().to_string()).clicked() {
+                                    if asking {
+                                        delete = Some(it.path.clone());
+                                    } else {
+                                        self.kit.confirm = Some(it.path.clone());
+                                    }
+                                }
+                                ui.label(RichText::new(&it.label).small());
+                                ui.weak(RichText::new(human(it.size)).small());
+                            });
+                        }
+                    });
+                    if let Some(p) = delete {
+                        // Solo dentro de la carpeta del kit.
+                        let inside = self.kit.dir.as_ref().is_some_and(|d| p.starts_with(d.join("javas")) || p.starts_with(d.join("drivers")));
+                        let r = if !inside {
+                            Err(std::io::Error::other("fuera del kit"))
+                        } else if p.is_dir() {
+                            std::fs::remove_dir_all(&p)
+                        } else {
+                            std::fs::remove_file(&p)
+                        };
+                        match r {
+                            Ok(()) => self.avisos.info(&tf!("Quitado del disco: {ruta}", ruta = p.display().to_string())),
+                            Err(e) => self.avisos.auto(tf!("✖ No se pudo borrar {ruta}: {e}", ruta = p.display().to_string(), e = e.to_string())),
+                        }
+                        self.kit.reload();
+                    }
+                }
                 if self.kit.show_download {
                     ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t!("Drivers:"));
+                        for (b, on) in &mut self.kit.bases {
+                            ui.checkbox(on, *b);
+                        }
+                    });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t!("Java:"));
                         for (i, v) in kit::JAVAS.iter().enumerate() {
                             ui.checkbox(&mut self.kit.want[i], v.to_string());
                         }
-                        let any = self.kit.want.iter().any(|w| *w);
-                        if ui.add_enabled(!busy && any, IconButton::new(Icon::Download, Tone::Live).label(t!("Descargar")).framed()).on_hover_text(t!("Java portátiles (Temurin) y drivers de SQL Server y MySQL, verificados")).clicked() {
+                        let any = self.kit.want.iter().any(|w| *w) || self.kit.bases.iter().any(|b| b.1);
+                        if ui.add_enabled(!busy && any, IconButton::new(Icon::Download, Tone::Live).label(t!("Descargar")).framed()).on_hover_text(t!("Java portátiles y varias versiones de driver de las bases marcadas, verificados; lo que ya está no se vuelve a bajar")).clicked() {
                             download = true;
                         }
                     });
@@ -451,8 +576,9 @@ impl App {
         if download {
             let dir = self.kit.dir.clone().filter(|d| Some(d) == kit::default_dir().as_ref()).or_else(kit::default_dir);
             let javas: Vec<u32> = kit::JAVAS.iter().zip(self.kit.want).filter(|(_, w)| *w).map(|(v, _)| *v).collect();
+            let bases: Vec<&'static str> = self.kit.bases.iter().filter(|b| b.1).map(|b| b.0).collect();
             if let Some(dir) = dir {
-                self.kit_job(ctx, move |progress| kit::download(&dir, &javas, progress));
+                self.kit_job(ctx, move |progress| kit::download(&dir, &javas, &bases, progress));
             }
         }
         if start {

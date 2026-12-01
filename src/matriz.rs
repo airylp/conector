@@ -283,6 +283,13 @@ fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usi
         // Usuario o contraseña mal: ni ajustes ni más intentos (cada uno cuenta para el bloqueo).
         let auth = is_auth_error(&pairs);
         let next = if fix && !auth && tried.len() < 5 { crate::cli_fix(&settings, dir, &c, &pairs, &tried, false, false) } else { None };
+        // Driver compilado para un Java más nuevo: no aplica (como los mssql .jre11 con Java 8).
+        let msg = get("mensaje");
+        if msg.contains("UnsupportedClassVersionError") || msg.contains("class file version") {
+            let need = msg.split("class file version ").nth(1).and_then(|r| r.split(['.', ')', ' ']).next()).and_then(|v| v.parse::<u32>().ok()).map(|cf| cf.saturating_sub(44));
+            cell.msg = need.map_or_else(|| "el driver necesita un Java más nuevo".to_owned(), |n| format!("el driver necesita Java {n}"));
+            return cell;
+        }
         let Some(f) = next else {
             cell.ok = Some(false);
             cell.auth = auth;
