@@ -517,3 +517,4 @@ Sin internet: copia a este equipo la carpeta del kit (o el zip conector-kit de l
 ✔ Kit listo en {ruta}	✔ Kit ready in {ruta}	✔ Kit prêt dans {ruta}
 ✔* = conecta tras ajustar · clic en una que conecta: usarla	✔* = connects after fixes · click one that connects to use it	✔* = se connecte après ajustement · cliquez sur une qui se connecte pour l'utiliser
 ✖ En {ruta} no hay carpetas javas ni drivers.	✖ {ruta} has no javas or drivers folder.	✖ {ruta} ne contient ni dossier javas ni dossier drivers.
+El servidor no responde ({e}). Revisa la dirección, el puerto, que esté encendido y el cortafuegos: no es problema de Java ni de drivers.	The server does not respond ({e}). Check the address, the port, that it is running and the firewall: it is not a Java or driver problem.	Le serveur ne répond pas ({e}). Vérifiez l'adresse, le port, qu'il est démarré et le pare-feu : ce n'est pas un problème de Java ni de pilotes.

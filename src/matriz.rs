@@ -147,24 +147,30 @@ fn load_passwords(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Java portátiles: cada carpeta de `javas/` (o una por debajo).
+/// Java portátiles: cada carpeta de `javas/` o hasta tres niveles por debajo
+/// (Zulu para Mac: `zulu…/zulu-8.jre/Contents/Home`).
 pub fn find_javas(dir: &Path) -> Vec<javas::Found> {
-    let mut out: Vec<javas::Found> = Vec::new();
-    let subdirs = |d: &Path| -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        v.sort();
-        v
-    };
-    for d in subdirs(dir) {
-        let homes: Vec<PathBuf> = match javas::home_of(&d) {
-            Some(h) => vec![h],
-            None => subdirs(&d).iter().filter_map(|x| javas::home_of(x)).collect(),
-        };
-        for h in homes {
+    fn walk(d: &Path, depth: u32, out: &mut Vec<javas::Found>) {
+        if let Some(h) = javas::home_of(d) {
             if !out.iter().any(|j| j.home == h) {
                 out.push(javas::describe(&h, "kit"));
             }
+            return;
         }
+        if depth == 0 {
+            return;
+        }
+        let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        v.sort();
+        for x in v {
+            walk(&x, depth - 1, out);
+        }
+    }
+    let mut out: Vec<javas::Found> = Vec::new();
+    let mut tops: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    tops.sort();
+    for d in tops {
+        walk(&d, 3, &mut out);
     }
     out.sort_by_key(|j| (j.major(), j.version.clone()));
     out

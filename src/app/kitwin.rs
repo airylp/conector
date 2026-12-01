@@ -19,6 +19,8 @@ pub(super) struct Run {
     total: usize,
     finished: bool,
     report: Option<PathBuf>,
+    /// El servidor no responde por TCP (no se prueba nada más).
+    unreachable: Option<String>,
 }
 
 pub(super) struct KitWin {
@@ -147,7 +149,8 @@ impl App {
             if system {
                 extra.extend(crate::javas::find());
             }
-            for j in extra {
+            // Sin versión (p. ej. el /usr/bin/java de macOS sin Java instalado): no es un Java de verdad.
+            for j in extra.into_iter().filter(|j| j.major().is_some()) {
                 let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
                 // La misma instalación o la misma versión (otra copia): una sola columna.
                 let same = |k: &crate::javas::Found| canon(&k.home) == canon(&j.home) || (k.version.is_some() && k.version == j.version && k.vendor == j.vendor);
@@ -164,6 +167,24 @@ impl App {
                 }
             }
             matriz::sort_jars(&mut jars);
+            // Servidor que no responde: no es cosa de Java ni de drivers (y no hace falta probar 60 veces).
+            if conn.ssh.trim().is_empty() {
+                if let Some(p) = crate::urlparts::parse(&conn.url).filter(|p| !p.host.is_empty()) {
+                    let port = if p.port.is_empty() { crate::urlparts::default_port(&p).to_owned() } else { p.port.clone() };
+                    let addr = format!("{}:{port}", p.host);
+                    let reach = std::net::ToSocketAddrs::to_socket_addrs(addr.as_str())
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut a| a.next().ok_or_else(|| "sin dirección".to_owned()))
+                        .and_then(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).map(|_| ()).map_err(|e| e.to_string()));
+                    if let Err(e) = reach {
+                        let mut r = st.lock().unwrap();
+                        r.unreachable = Some(format!("{addr}: {e}"));
+                        r.finished = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
             let conns = vec![conn];
             let work = matriz::plan(&conns, javas.len(), &jars);
             {
@@ -319,6 +340,10 @@ impl App {
             });
             let Some(run) = self.kit.run.clone() else { return };
             let r = run.lock().unwrap();
+            if let Some(e) = &r.unreachable {
+                crate::estilo::alerta(ui, crate::estilo::Tipo::Error, &tf!("El servidor no responde ({e}). Revisa la dirección, el puerto, que esté encendido y el cortafuegos: no es problema de Java ni de drivers.", e = e));
+                return;
+            }
             if r.total == 0 && !r.finished {
                 ui.horizontal(|ui| {
                     ui.spinner();

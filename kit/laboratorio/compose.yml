@@ -8,18 +8,18 @@ x-mysql: &mysql
   platform: linux/amd64
 
 services:
-  mssql2017: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2017-latest", ports: ["127.0.0.1:14317:1433"] }
-  mssql2019: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2019-latest", ports: ["127.0.0.1:14319:1433"] }
-  mssql2022: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2022-latest", ports: ["127.0.0.1:14322:1433"] }
-  mssql2025: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2025-latest", ports: ["127.0.0.1:14325:1433"] }
+  mssql2017: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2017-latest", ports: ["${LAB_IP:-127.0.0.1}:14317:1433"] }
+  mssql2019: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2019-latest", ports: ["${LAB_IP:-127.0.0.1}:14319:1433"] }
+  mssql2022: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2022-latest", ports: ["${LAB_IP:-127.0.0.1}:14322:1433"] }
+  mssql2025: { <<: *mssql, image: "mcr.microsoft.com/mssql/server:2025-latest", ports: ["${LAB_IP:-127.0.0.1}:14325:1433"] }
   # «Servidor antiguo»: solo TLS 1.0, cifrado obligatorio, certificado SHA-1 autofirmado.
   mssql2019-tls10:
     <<: *mssql
     image: "mcr.microsoft.com/mssql/server:2019-latest"
-    ports: ["127.0.0.1:14320:1433"]
+    ports: ["${LAB_IP:-127.0.0.1}:14320:1433"]
     volumes: ["./tls10/mssql.conf:/var/opt/mssql/mssql.conf:ro", "./tls10/certs:/var/opt/mssql/certs:ro"]
-  mysql56: { <<: *mysql, image: "mysql:5.6", ports: ["127.0.0.1:13356:3306"] }
-  mysql57: { <<: *mysql, image: "mysql:5.7", ports: ["127.0.0.1:13357:3306"] }
-  mysql80: { <<: *mysql, image: "mysql:8.0", ports: ["127.0.0.1:13380:3306"] }
-  mysql84: { <<: *mysql, image: "mysql:8.4", ports: ["127.0.0.1:13384:3306"] }
-  mysql9: { <<: *mysql, image: "mysql:9", ports: ["127.0.0.1:13390:3306"] }
+  mysql56: { <<: *mysql, image: "mysql:5.6", ports: ["${LAB_IP:-127.0.0.1}:13356:3306"] }
+  mysql57: { <<: *mysql, image: "mysql:5.7", ports: ["${LAB_IP:-127.0.0.1}:13357:3306"] }
+  mysql80: { <<: *mysql, image: "mysql:8.0", ports: ["${LAB_IP:-127.0.0.1}:13380:3306"] }
+  mysql84: { <<: *mysql, image: "mysql:8.4", ports: ["${LAB_IP:-127.0.0.1}:13384:3306"] }
+  mysql9: { <<: *mysql, image: "mysql:9", ports: ["${LAB_IP:-127.0.0.1}:13390:3306"] }

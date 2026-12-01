@@ -144,6 +144,26 @@ fn jre_asset(v: u32) -> Result<(String, String, String), String> {
     if let Some(p) = crate::descarga::texto(&api, None).ok().and_then(|j| adoptium_package(&j)) {
         return Ok(p);
     }
+    // Temurin no tiene todo (p. ej. Java 8 para Mac con chip Apple): GitHub y, si no, Azul Zulu.
+    temurin_github(v, os, arch).or_else(|e| zulu(v, os, arch).map_err(|z| format!("{e}; Zulu: {z}")))
+}
+
+/// JRE de Azul Zulu (API de metadatos de Azul, con su SHA-256).
+fn zulu(v: u32, os: &str, arch: &str) -> Result<(String, String, String), String> {
+    let os = if os == "mac" { "macos" } else { os };
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    let list = crate::descarga::texto(
+        &format!("https://api.azul.com/metadata/v1/zulu/packages/?java_version={v}&os={os}&arch={arch}&java_package_type=jre&archive_type={ext}&javafx_bundled=false&latest=true&release_status=ga&availability_types=CA&page_size=1"),
+        None,
+    )?;
+    let uuid = json_str(&list, "package_uuid").ok_or(format!("Java {v}: Zulu no tiene JRE para {os}/{arch}"))?;
+    let info = crate::descarga::texto(&format!("https://api.azul.com/metadata/v1/zulu/packages/{uuid}"), None)?;
+    let link = json_str(&info, "download_url").ok_or("Zulu: sin enlace de descarga")?;
+    let sum = json_str(&info, "sha256_hash").filter(|s| s.len() == 64).ok_or("Zulu: sin suma SHA-256")?;
+    Ok((json_str(&info, "name").unwrap_or_else(|| link.rsplit('/').next().unwrap_or("jre").to_owned()), link, sum))
+}
+
+fn temurin_github(v: u32, os: &str, arch: &str) -> Result<(String, String, String), String> {
     let rel = crate::descarga::texto(&format!("https://api.github.com/repos/adoptium/temurin{v}-binaries/releases/latest"), Some("application/vnd.github+json"))?;
     let ext = if os == "windows" { ".zip" } else { ".tar.gz" };
     let want = format!("jre_{arch}_{os}_hotspot");
@@ -260,5 +280,30 @@ mod tests {
         let r = download(&d, &[8], &|m| eprintln!("{m}"));
         eprintln!("{r:?}");
         assert!(r.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pruebas_zulu {
+    /// Java 8 para Mac con chip Apple (Zulu) con red: `KIT_RED=1 cargo test --release zulu_mac -- --nocapture`.
+    #[test]
+    fn zulu_mac() {
+        if std::env::var_os("KIT_RED").is_none() {
+            return;
+        }
+        let (name, link, sum) = super::zulu(8, "mac", "aarch64").unwrap();
+        eprintln!("{name}\n{link}\n{sum}");
+        let d = std::env::temp_dir().join("kit-zulu");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("javas/java8")).unwrap();
+        let a = d.join(&name);
+        super::fetch_checked(&link, &a, "zulu", &|_| {}, |p| {
+            let got = super::file_hash::<sha2::Sha256>(p)?;
+            if got == sum { Ok(()) } else { Err("suma".into()) }
+        })
+        .unwrap();
+        crate::javadl::extract(&a, &d.join("javas/java8")).unwrap();
+        let out = std::process::Command::new("find").arg(d.join("javas")).args(["-maxdepth", "5", "-name", "release"]).output().unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stdout));
     }
 }
