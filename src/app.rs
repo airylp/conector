@@ -1196,7 +1196,8 @@ impl App {
     fn diagnose_form(&self, e: &ErrInfo, tried: &[&'static str]) -> Option<crate::autoajuste::Fix> {
         let f = self.form.as_ref()?;
         let template = template_for(&f.conn.url);
-        let state = crate::autoajuste::State { template, url: &f.conn.url, props: &f.props, legacy: f.conn.legacy_tls, driver: &f.conn.driver };
+        let swap = if template == Some("SQL Server") { self.mssql_swap(f) } else { None };
+        let state = crate::autoajuste::State { template, url: &f.conn.url, props: &f.props, legacy: f.conn.legacy_tls, driver: &f.conn.driver, swap };
         let current = bridge::java_path(&self.settings.java);
         let cached = self.javas.lock().ok().and_then(|g| g.clone());
         let java_for = |n: u32| {
@@ -1207,6 +1208,35 @@ impl App {
         };
         let err = format!("{}\n{}", e.msg, e.detail);
         crate::autoajuste::diagnose(&state, &err, tried, java_for)
+    }
+
+    /// Jar de SQL Server viejo en la conexión y otro mejor en las mismas carpetas
+    /// (o en `<catálogo>/drivers`): el cambio para «Jar del driver».
+    fn mssql_swap(&self, f: &Form) -> Option<crate::autoajuste::Change> {
+        let conn = f.built();
+        let used = conn.jar_paths(&self.catalog.dir);
+        let mut dirs: Vec<std::path::PathBuf> = used.iter().filter_map(|p| p.parent().map(Into::into)).collect();
+        dirs.push(self.catalog.dir.join("drivers"));
+        dirs.sort();
+        dirs.dedup();
+        let candidates: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")))
+            .collect();
+        let (old, new) = crate::autoajuste::mssql_swap(&used, &candidates, self.java_major())?;
+        let rel = |p: &std::path::Path| p.strip_prefix(&self.catalog.dir).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string());
+        // Jar sueltos: se cambia el viejo por el nuevo; con carpetas (o vacío) solo queda el nuevo,
+        // para que el viejo no se cargue.
+        let lines: Vec<&str> = f.jars.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let all_files = !lines.is_empty() && lines.iter().all(|l| store::resolve(&self.catalog.dir, l).is_file());
+        let text = if all_files {
+            lines.iter().map(|l| if store::resolve(&self.catalog.dir, l) == old { rel(&new) } else { (*l).to_owned() }).collect::<Vec<_>>().join("\n")
+        } else {
+            rel(&new)
+        };
+        let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Some(crate::autoajuste::Change::Jars(text, name(&old), name(&new)))
     }
 
     fn auto_fix(&mut self, e: &ErrInfo) -> bool {
@@ -1223,6 +1253,11 @@ impl App {
                 Change::Legacy => f.conn.legacy_tls = true,
                 Change::ClearDriver => f.conn.driver.clear(),
                 Change::Java(home, _) => self.auto.switch_java = Some(home.clone()),
+                Change::Jars(text, _, _) => {
+                    f.jars = text.clone();
+                    // La clase la pone el jar nuevo (la del viejo puede no existir).
+                    f.conn.driver.clear();
+                }
             }
         }
         self.auto.applied.push(fix.text());

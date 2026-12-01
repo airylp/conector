@@ -15,6 +15,8 @@ pub enum Change {
     ClearDriver,
     /// Usar otro Java (carpeta, descripción).
     Java(String, String),
+    /// Cambiar el jar del driver: (texto nuevo de «Jar del driver», jar viejo, jar nuevo).
+    Jars(String, String, String),
 }
 
 impl Change {
@@ -25,6 +27,7 @@ impl Change {
             Change::Legacy => t!("«Servidor antiguo (TLS 1.0/1.1)» marcado").into(),
             Change::ClearDriver => t!("clase del driver vacía (se busca en los jar)").into(),
             Change::Java(_, label) => tf!("Java: {java}", java = label),
+            Change::Jars(_, old, new) => tf!("jar del driver: {viejo} → {nuevo}", viejo = old, nuevo = new),
         }
     }
 }
@@ -53,6 +56,8 @@ pub struct State<'a> {
     pub props: &'a str,
     pub legacy: bool,
     pub driver: &'a str,
+    /// Driver de SQL Server mejor que el que se usa (ver `mssql_swap`).
+    pub swap: Option<Change>,
 }
 
 impl State<'_> {
@@ -81,6 +86,11 @@ pub fn diagnose(s: &State, err: &str, tried: &[&'static str], java_for: impl FnO
             out.push(Fix { key, reason, changes });
         }
     };
+
+    // Driver de SQL Server viejo (o para otro Java) y uno mejor a mano: es lo primero.
+    if let Some(c) = &s.swap {
+        push("jar", t!("el driver de SQL Server no sirve con este Java y hay otro mejor").into(), vec![c.clone()]);
+    }
 
     // Driver compilado para un Java más nuevo.
     let need = regex_num(&e, "necesita java ").or_else(|| regex_num(&e, "class file version ").map(|v| v.saturating_sub(44)));
@@ -145,6 +155,46 @@ pub fn diagnose(s: &State, err: &str, tried: &[&'static str], java_for: impl FnO
     out.into_iter().next()
 }
 
+/// Versión y Java mínimo de un jar del driver de Microsoft por su nombre:
+/// `sqljdbc-1.0.jar`, `sqljdbc4.jar`, `sqljdbc42.jar`, `mssql-jdbc-12.8.1.jre8.jar`,
+/// `mssql-7.2.2.jre8.jar`. `None` = no es de SQL Server.
+pub fn mssql_jar(name: &str) -> Option<(Vec<u32>, u32)> {
+    let n = name.to_lowercase();
+    let n = n.strip_suffix(".jar")?;
+    let nums = |x: &str| -> Vec<u32> { x.split(|c: char| !c.is_ascii_digit()).filter(|d| !d.is_empty()).filter_map(|d| d.parse().ok()).collect() };
+    if let Some(rest) = n.strip_prefix("sqljdbc") {
+        // sqljdbc4 = 4.0, sqljdbc41 = 4.1, sqljdbc42 = 4.2; sqljdbc-1.0 = 1.0; sqljdbc = 1.x.
+        let v = if let Some(r) = rest.strip_prefix(['-', '_']) {
+            nums(r)
+        } else {
+            rest.chars().filter(char::is_ascii_digit).filter_map(|c| c.to_digit(10)).collect()
+        };
+        return Some((if v.is_empty() { vec![1] } else { v }, 5));
+    }
+    let rest = n.strip_prefix("mssql-jdbc-").or_else(|| n.strip_prefix("mssql-"))?;
+    let (ver, jre) = match rest.find(".jre") {
+        Some(i) => (&rest[..i], nums(&rest[i + 4..]).first().copied().unwrap_or(8)),
+        None => (rest, 8),
+    };
+    let v = nums(ver);
+    (!v.is_empty()).then_some((v, jre))
+}
+
+/// Si el jar de SQL Server en uso es muy viejo (anterior a 6, sin TLS 1.2 ni
+/// Java 8 actuales) o pide un Java más nuevo que `java`, el mejor de `candidates`
+/// que sirva: (jar viejo, jar nuevo).
+pub fn mssql_swap(used: &[std::path::PathBuf], candidates: &[std::path::PathBuf], java: Option<u32>) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let name = |p: &std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let fits = |jre: u32| java.is_none_or(|j| jre <= j);
+    let bad = used.iter().find(|p| mssql_jar(&name(p)).is_some_and(|(v, jre)| v < vec![6] || !fits(jre)))?;
+    let best = candidates
+        .iter()
+        .filter(|p| *p != bad)
+        .filter_map(|p| mssql_jar(&name(p)).filter(|(v, jre)| *v >= vec![6] && fits(*jre)).map(|(v, jre)| (v, jre, p)))
+        .max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))?;
+    Some((bad.clone(), best.2.clone()))
+}
+
 /// Número tras `pre` en `s`.
 fn regex_num(s: &str, pre: &str) -> Option<u32> {
     let i = s.find(pre)? + pre.len();
@@ -157,7 +207,7 @@ mod tests {
     use super::*;
 
     fn st<'a>(url: &'a str, props: &'a str, legacy: bool) -> State<'a> {
-        State { template: Some("SQL Server"), url, props, legacy, driver: "" }
+        State { template: Some("SQL Server"), url, props, legacy, driver: "", swap: None }
     }
 
     #[test]
@@ -182,14 +232,36 @@ mod tests {
     fn certificado_y_otros() {
         let f = diagnose(&st("jdbc:sqlserver://h", "", false), "PKIX path building failed: unable to find valid certification path", &[], |_| None).unwrap();
         assert_eq!(f.changes, vec![Change::Param("encrypt", Some("true")), Change::Param("trustServerCertificate", Some("true"))]);
-        let my = State { template: Some("MySQL"), url: "jdbc:mysql://h/db", props: "", legacy: false, driver: "" };
+        let my = State { template: Some("MySQL"), url: "jdbc:mysql://h/db", props: "", legacy: false, driver: "", swap: None };
         let f = diagnose(&my, "Public Key Retrieval is not allowed", &[], |_| None).unwrap();
         assert_eq!(f.changes, vec![Change::Param("allowPublicKeyRetrieval", Some("true"))]);
-        let pg = State { template: Some("PostgreSQL"), url: "jdbc:postgresql://h/db?sslmode=require", props: "", legacy: false, driver: "" };
+        let pg = State { template: Some("PostgreSQL"), url: "jdbc:postgresql://h/db?sslmode=require", props: "", legacy: false, driver: "", swap: None };
         let f = diagnose(&pg, "The server does not support SSL.", &[], |_| None).unwrap();
         assert_eq!(f.changes, vec![Change::Param("sslmode", Some("disable"))]);
-        let d = State { template: None, url: "jdbc:x:", props: "", legacy: false, driver: "com.Malo" };
+        let d = State { template: None, url: "jdbc:x:", props: "", legacy: false, driver: "com.Malo", swap: None };
         assert_eq!(diagnose(&d, "no se encuentra la clase del driver: com.Malo", &[], |_| None).unwrap().changes, vec![Change::ClearDriver]);
+    }
+
+    #[test]
+    fn driver_viejo_de_sql_server() {
+        assert_eq!(mssql_jar("sqljdbc-1.0.jar"), Some((vec![1, 0], 5)));
+        assert_eq!(mssql_jar("sqljdbc4.jar"), Some((vec![4], 5)));
+        assert_eq!(mssql_jar("sqljdbc42.jar"), Some((vec![4, 2], 5)));
+        assert_eq!(mssql_jar("mssql-7.2.2.jre8.jar"), Some((vec![7, 2, 2], 8)));
+        assert_eq!(mssql_jar("mssql-jdbc-12.8.1.jre11.jar"), Some((vec![12, 8, 1], 11)));
+        assert_eq!(mssql_jar("postgresql-42.7.4.jar"), None);
+        let p = |n: &str| std::path::PathBuf::from(format!("/d/{n}"));
+        let all = [p("sqljdbc-1.0.jar"), p("mssql-7.2.2.jre8.jar"), p("mssql-jdbc-12.8.1.jre11.jar"), p("h2.jar")];
+        // Java 8: el jre11 no sirve; queda el 7.2.2.
+        assert_eq!(mssql_swap(&[p("sqljdbc-1.0.jar")], &all, Some(8)), Some((p("sqljdbc-1.0.jar"), p("mssql-7.2.2.jre8.jar"))));
+        assert_eq!(mssql_swap(&[p("sqljdbc-1.0.jar")], &all, Some(17)).unwrap().1, p("mssql-jdbc-12.8.1.jre11.jar"));
+        // jre11 en Java 8 también se cambia; uno bueno no.
+        assert_eq!(mssql_swap(&[p("mssql-jdbc-12.8.1.jre11.jar")], &all, Some(8)).unwrap().1, p("mssql-7.2.2.jre8.jar"));
+        assert_eq!(mssql_swap(&[p("mssql-7.2.2.jre8.jar")], &all, Some(8)), None);
+        assert_eq!(mssql_swap(&[p("sqljdbc-1.0.jar")], &[p("sqljdbc-1.0.jar")], Some(8)), None);
+        // Va primero.
+        let s = State { swap: Some(Change::Jars("x".into(), "a".into(), "b".into())), ..st("jdbc:sqlserver://h", "", false) };
+        assert_eq!(diagnose(&s, "Unexpected rethrowing", &[], |_| None).unwrap().key, "jar");
     }
 
     #[test]
