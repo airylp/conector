@@ -203,8 +203,16 @@ mod tests {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
         let t = table();
         let mut missing = Vec::new();
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            let p = e.path();
+        // src/ y sus subcarpetas (src/app/…).
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { dirs.push(p) } else { files.push(p) }
+            }
+        }
+        for p in files {
             if p.extension().is_none_or(|x| x != "rs") || p.ends_with("i18n.rs") {
                 continue;
             }

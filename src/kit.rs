@@ -1,0 +1,264 @@
+//! Kit de pruebas dentro de la aplicación: Java portátiles y drivers de
+//! SQL Server y MySQL en una carpeta (`javas/`, `drivers/`). Se descarga desde
+//! la aplicación o, en un equipo sin internet, se lee de una carpeta o de un zip
+//! copiado a mano (el `conector-kit-…-windows.zip` de GitHub, o la carpeta que
+//! esta misma ventana descargó en otro equipo). Lo prueba `matriz`.
+
+use std::path::{Path, PathBuf};
+
+/// Java que se ofrecen (mayores).
+pub const JAVAS: [u32; 5] = [8, 11, 17, 21, 25];
+/// Drivers de SQL Server: uno por versión mayor (jre8 sirve desde Java 8).
+const MSSQL: [&str; 10] = ["6.4.0.jre8", "7.4.1.jre8", "8.4.1.jre8", "9.4.1.jre8", "10.2.3.jre8", "11.2.3.jre8", "12.10.2.jre8", "12.10.2.jre11", "13.6.3.jre8", "13.6.3.jre11"];
+/// MySQL: 5.1 (servidores 5.x), 8.0, 8.4 y la última publicada.
+const MYSQL: [(&str, &str, &str); 3] = [("mysql", "mysql-connector-java", "5.1.49"), ("com.mysql", "mysql-connector-j", "8.0.33"), ("com.mysql", "mysql-connector-j", "8.4.0")];
+
+fn saved_file() -> Option<PathBuf> {
+    Some(crate::store::config_dir()?.join("kit.txt"))
+}
+
+/// Donde se descarga el kit: `<config>/kit`.
+pub fn default_dir() -> Option<PathBuf> {
+    Some(crate::store::config_dir()?.join("kit"))
+}
+
+pub fn is_kit(d: &Path) -> bool {
+    d.join("javas").is_dir() || d.join("drivers").is_dir()
+}
+
+/// Carpeta del kit: la elegida por última vez, la del ejecutable (conector
+/// copiado dentro del kit) o la descargada.
+pub fn location() -> Option<PathBuf> {
+    let chosen = saved_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    [chosen, exe, default_dir()].into_iter().flatten().find(|d| is_kit(d))
+}
+
+pub fn remember(dir: &Path) {
+    if let Some(f) = saved_file() {
+        let _ = crate::store::write_atomic(&f, dir.display().to_string().as_bytes(), false);
+    }
+}
+
+/// Carpeta elegida a mano: ella misma o una de sus subcarpetas si el kit va dentro.
+pub fn find_root(dir: &Path) -> Option<PathBuf> {
+    if is_kit(dir) {
+        return Some(dir.to_path_buf());
+    }
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.is_dir() && is_kit(p))
+}
+
+/// Descomprime el zip de un kit en `<config>/kits/<nombre>` y devuelve su raíz.
+pub fn import_zip(zip: &Path, progress: &dyn Fn(String)) -> Result<PathBuf, String> {
+    let stem = zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "kit".into());
+    let dest = crate::store::config_dir().ok_or("sin carpeta de configuración")?.join("kits").join(crate::store::file_id(&stem));
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    progress(format!("Descomprimiendo {}…", zip.display()));
+    let f = std::fs::File::open(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+    let mut a = zip::ZipArchive::new(f).map_err(|e| format!("no es un zip válido: {e}"))?;
+    a.extract(&dest).map_err(|e| format!("no se pudo descomprimir: {e}"))?;
+    let root = find_root(&dest).ok_or("el zip no trae las carpetas javas/ ni drivers/")?;
+    remember(&root);
+    Ok(root)
+}
+
+// ---------- descarga ----------
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn file_hash<D: sha2::Digest>(p: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    let mut h = D::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
+/// Descarga con avance («nombre · 42 %») a un temporal; lo verifica con `check` y lo deja en `dest`.
+fn fetch_checked(url: &str, dest: &Path, what: &str, progress: &dyn Fn(String), check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let tmp = dest.with_extension("parte");
+    let mut last = String::new();
+    let r = crate::descarga::a_archivo(url, &tmp, &mut |done, total| {
+        let p = match total {
+            Some(t) if t > 0 => format!("{what} · {} %", done * 100 / t),
+            _ => format!("{what} · {} MB", done / 1_048_576),
+        };
+        if p != last {
+            progress(p.clone());
+            last = p;
+        }
+    });
+    if let Err(e) = r.map_err(|e| format!("{url}: {e}")).and_then(|_| check(&tmp)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())
+}
+
+/// `"clave": "valor"` dentro de un trozo de JSON plano.
+fn json_str(obj: &str, key: &str) -> Option<String> {
+    let at = obj.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = obj[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_owned())
+}
+
+/// Objeto `"package": {…}` de la respuesta de Adoptium (no el instalador: otra suma).
+fn adoptium_package(json: &str) -> Option<(String, String, String)> {
+    let at = json.find("\"package\"")?;
+    let obj = &json[at..];
+    let obj = &obj[obj.find('{')?..];
+    let obj = &obj[..obj.find('}')?];
+    Some((json_str(obj, "name")?, json_str(obj, "link")?, json_str(obj, "checksum")?))
+}
+
+fn os_arch() -> Result<(&'static str, &'static str), String> {
+    let os = match std::env::consts::OS {
+        "linux" => "linux",
+        "macos" => "mac",
+        "windows" => "windows",
+        o => return Err(format!("sistema sin Java portátil: {o}")),
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "aarch64",
+        a => return Err(format!("arquitectura sin Java portátil: {a}")),
+    };
+    Ok((os, arch))
+}
+
+/// (nombre, enlace, SHA-256) del JRE `v` más reciente: API de Adoptium o, si no
+/// responde, la última versión publicada en GitHub (adoptium/temurinN-binaries).
+fn jre_asset(v: u32) -> Result<(String, String, String), String> {
+    let (os, arch) = os_arch()?;
+    let api = format!("https://api.adoptium.net/v3/assets/latest/{v}/hotspot?architecture={arch}&image_type=jre&os={os}");
+    if let Some(p) = crate::descarga::texto(&api, None).ok().and_then(|j| adoptium_package(&j)) {
+        return Ok(p);
+    }
+    let rel = crate::descarga::texto(&format!("https://api.github.com/repos/adoptium/temurin{v}-binaries/releases/latest"), Some("application/vnd.github+json"))?;
+    let ext = if os == "windows" { ".zip" } else { ".tar.gz" };
+    let want = format!("jre_{arch}_{os}_hotspot");
+    let link = rel
+        .split("\"browser_download_url\"")
+        .skip(1)
+        .filter_map(|s| json_str(&format!("\"u\"{s}"), "u"))
+        .find(|u| u.contains(&want) && u.ends_with(ext))
+        .ok_or(format!("Java {v}: sin JRE para {os}/{arch}"))?;
+    let sum: String = crate::descarga::texto(&format!("{link}.sha256.txt"), None)?.chars().take(64).collect();
+    Ok((link.rsplit('/').next().unwrap_or("jre").to_owned(), link, sum))
+}
+
+fn download_java(dir: &Path, v: u32, progress: &dyn Fn(String)) -> Result<(), String> {
+    progress(format!("Java {v}: buscando…"));
+    let (name, link, sum) = jre_asset(v)?;
+    let javas = dir.join("javas");
+    std::fs::create_dir_all(&javas).map_err(|e| e.to_string())?;
+    let archive = javas.join(&name);
+    fetch_checked(&link, &archive, &format!("Java {v}"), progress, |p| {
+        let got = file_hash::<sha2::Sha256>(p)?;
+        if got.eq_ignore_ascii_case(sum.trim()) { Ok(()) } else { Err(format!("{name}: la suma SHA-256 no coincide")) }
+    })?;
+    progress(format!("Java {v}: descomprimiendo…"));
+    let out = javas.join(format!("java{v}"));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let r = crate::javadl::extract(&archive, &out);
+    let _ = std::fs::remove_file(&archive);
+    r.map_err(|e| format!("Java {v}: no se pudo descomprimir: {e}"))
+}
+
+fn download_jar(dir: &Path, g: &str, a: &str, v: &str, progress: &dyn Fn(String)) -> Result<(), String> {
+    let drivers = dir.join("drivers");
+    std::fs::create_dir_all(&drivers).map_err(|e| e.to_string())?;
+    let file = format!("{a}-{v}.jar");
+    let dest = drivers.join(&file);
+    if dest.is_file() {
+        return Ok(());
+    }
+    let url = format!("https://repo1.maven.org/maven2/{}/{a}/{v}/{file}", g.replace('.', "/"));
+    let want: String = crate::descarga::texto(&format!("{url}.sha1"), None)?.trim().chars().take(40).collect();
+    fetch_checked(&url, &dest, &file, progress, |p| {
+        let got = file_hash::<sha1::Sha1>(p)?;
+        if got.eq_ignore_ascii_case(&want) { Ok(()) } else { Err(format!("{file}: la suma SHA-1 no coincide")) }
+    })
+}
+
+/// Descarga a `dir` los Java `javas` y los drivers de SQL Server y MySQL.
+/// Sigue aunque falle alguno; devuelve el resumen o error si no bajó nada.
+pub fn download(dir: &Path, javas: &[u32], progress: &dyn Fn(String)) -> Result<String, String> {
+    let mut ok = (0, 0);
+    let mut failed: Vec<String> = Vec::new();
+    let mut jars: Vec<(String, String, String)> = MSSQL.iter().map(|v| ("com.microsoft.sqlserver".into(), "mssql-jdbc".into(), (*v).into())).collect();
+    jars.extend(MYSQL.iter().map(|(g, a, v)| ((*g).into(), (*a).into(), (*v).into())));
+    match crate::descarga::texto("https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/maven-metadata.xml", None).ok().and_then(|m| crate::javadl::pick_version(&m, "mysql-connector-j", None)) {
+        Some(v) if !jars.iter().any(|j| j.2 == v) => jars.push(("com.mysql".into(), "mysql-connector-j".into(), v)),
+        Some(_) => {}
+        None => failed.push("MySQL Connector/J: no se pudo saber la última versión".into()),
+    }
+    for (g, a, v) in &jars {
+        match download_jar(dir, g, a, v, progress) {
+            Ok(()) => ok.1 += 1,
+            Err(e) => failed.push(e),
+        }
+    }
+    for &v in javas {
+        match download_java(dir, v, progress) {
+            Ok(()) => ok.0 += 1,
+            Err(e) => failed.push(e),
+        }
+    }
+    if ok == (0, 0) {
+        return Err(failed.join("\n"));
+    }
+    remember(dir);
+    let mut msg = format!("{} Java y {} drivers en {}", ok.0, ok.1, dir.display());
+    if !failed.is_empty() {
+        msg.push_str("\nNo se pudieron bajar:\n");
+        msg.push_str(&failed.join("\n"));
+    }
+    Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paquete_de_adoptium() {
+        let j = r#"[{"binary":{"installer":{"checksum":"1111111111111111111111111111111111111111111111111111111111111111","link":"https://x/a.msi","name":"OpenJDK17U-jre.msi"},
+            "package":{"checksum":"739d8f2fd286dc2736d55cc8c9260980baefd275ad48cda242335bb0f08e0795","link":"https://x/OpenJDK17U-jre.zip","name":"OpenJDK17U-jre.zip","size":1}}}]"#;
+        let (n, l, s) = adoptium_package(j).unwrap();
+        assert_eq!(n, "OpenJDK17U-jre.zip");
+        assert_eq!(l, "https://x/OpenJDK17U-jre.zip");
+        assert!(s.starts_with("739d8f"));
+    }
+
+    #[test]
+    fn raiz_del_kit() {
+        let d = std::env::temp_dir().join(format!("kit-raiz-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("kit-conector-windows/drivers")).unwrap();
+        assert_eq!(find_root(&d), Some(d.join("kit-conector-windows")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Descarga real (red): `KIT_RED=1 cargo test --release kit_real -- --nocapture`.
+    #[test]
+    fn kit_real() {
+        if std::env::var_os("KIT_RED").is_none() {
+            return;
+        }
+        let d = std::env::temp_dir().join("kit-real");
+        let r = download(&d, &[8], &|m| eprintln!("{m}"));
+        eprintln!("{r:?}");
+        assert!(r.is_ok());
+    }
+}

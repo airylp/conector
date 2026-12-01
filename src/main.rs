@@ -16,6 +16,7 @@ mod javadl;
 mod javas;
 #[cfg(target_os = "macos")]
 mod macmenu;
+mod kit;
 mod matriz;
 mod proto;
 mod server;

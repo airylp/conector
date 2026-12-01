@@ -13,16 +13,19 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 /// Resultado de una combinación.
-struct Cell {
-    conn: usize,
-    java: usize,
-    jar: usize,
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub conn: usize,
+    pub java: usize,
+    pub jar: usize,
     /// `None` = no aplica (el driver pide un Java más nuevo).
-    ok: Option<bool>,
-    ms: String,
-    fixes: Vec<String>,
-    msg: String,
-    product: String,
+    pub ok: Option<bool>,
+    pub ms: String,
+    /// Ajustes aplicados (texto) y los cambios para repetirlos.
+    pub fixes: Vec<String>,
+    pub changes: Vec<autoajuste::Change>,
+    pub msg: String,
+    pub product: String,
 }
 
 pub fn run(dir: &Path, fix: bool) -> ExitCode {
@@ -35,39 +38,19 @@ pub fn run(dir: &Path, fix: bool) -> ExitCode {
     }
     let pass = load_passwords(dir);
     // Trabajo: conexión × Java × driver de su tipo.
-    let mut work = Vec::new();
-    for (ci, c) in conns.iter().enumerate() {
-        for ji in 0..javas.len() {
-            for ki in jars_for(&c.url, &jars) {
-                work.push((ci, ji, ki));
-            }
-        }
-    }
+    let work = plan(&conns, javas.len(), &jars);
     eprintln!("{} conexiones × {} Java × drivers = {} pruebas", conns.len(), javas.len(), work.len());
-    let queue = Arc::new(Mutex::new(work.into_iter()));
-    let cells = Arc::new(Mutex::new(Vec::<Cell>::new()));
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            let (queue, cells, conns, javas, jars, pass) = (queue.clone(), cells.clone(), &conns, &javas, &jars, &pass);
-            sc.spawn(move || {
-                loop {
-                    let Some((ci, ji, ki)) = queue.lock().unwrap().next() else { break };
-                    let cell = probe(dir, &conns[ci], ci, &javas[ji], ji, &jars[ki], ki, pass, fix);
-                    let mark = match cell.ok {
-                        Some(true) if cell.fixes.is_empty() => "OK",
-                        Some(true) => "OK+ajuste",
-                        Some(false) => "ERROR",
-                        None => "n/a",
-                    };
-                    eprintln!("{mark:9} {} · {} · {}", conns[ci].name, javas[ji].label(), name(&jars[ki]));
-                    cells.lock().unwrap().push(cell);
-                }
-            });
-        }
+    let password = |c: &store::Conn| pass.iter().find(|(k, _)| *k == c.id || k.eq_ignore_ascii_case(&c.name)).map(|(_, v)| v.clone()).or_else(|| std::env::var("CONECTOR_CLAVE").ok()).unwrap_or_default();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let cells = run_cells(dir, &conns, &javas, &jars, work, &password, fix, &stop, &|cell: &Cell| {
+        let mark = match cell.ok {
+            Some(true) if cell.fixes.is_empty() => "OK",
+            Some(true) => "OK+ajuste",
+            Some(false) => "ERROR",
+            None => "n/a",
+        };
+        eprintln!("{mark:9} {} · {} · {}", conns[cell.conn].name, javas[cell.java].label(), name(&jars[cell.jar]));
     });
-    let mut cells = std::mem::take(&mut *cells.lock().unwrap());
-    cells.sort_by_key(|c| (c.conn, c.jar, c.java));
     let tsv = dir.join("informe.tsv");
     let html = dir.join("informe.html");
     let mut t = String::from("conexion\tjava\tdriver\tresultado\tms\tajustes\tservidor\tmensaje\n");
@@ -87,7 +70,54 @@ pub fn run(dir: &Path, fix: bool) -> ExitCode {
     if ok > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-fn name(p: &Path) -> String {
+/// Trabajo: conexión × Java × driver de su tipo.
+pub fn plan(conns: &[store::Conn], javas: usize, jars: &[PathBuf]) -> Vec<(usize, usize, usize)> {
+    let mut work = Vec::new();
+    for (ci, c) in conns.iter().enumerate() {
+        for ji in 0..javas {
+            for ki in jars_for(&c.url, jars) {
+                work.push((ci, ji, ki));
+            }
+        }
+    }
+    work
+}
+
+/// Prueba `work` en 4 hilos (JVM nueva por combinación); `stop` corta lo que falte.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cells(
+    dir: &Path,
+    conns: &[store::Conn],
+    javas: &[javas::Found],
+    jars: &[PathBuf],
+    work: Vec<(usize, usize, usize)>,
+    password: &(dyn Fn(&store::Conn) -> String + Sync),
+    fix: bool,
+    stop: &std::sync::atomic::AtomicBool,
+    on_cell: &(dyn Fn(&Cell) + Sync),
+) -> Vec<Cell> {
+    let queue = Mutex::new(work.into_iter());
+    let cells = Mutex::new(Vec::<Cell>::new());
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            let (queue, cells) = (&queue, &cells);
+            sc.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Some((ci, ji, ki)) = queue.lock().unwrap().next() else { break };
+                    let cell = probe(dir, &conns[ci], ci, &javas[ji], ji, &jars[ki], ki, &password(&conns[ci]), fix);
+                    on_cell(&cell);
+                    cells.lock().unwrap().push(cell);
+                }
+            });
+        }
+    });
+    let mut cells = cells.into_inner().unwrap();
+    cells.sort_by_key(|c| (c.conn, c.jar, c.java));
+    cells
+}
+
+pub fn name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
@@ -118,7 +148,7 @@ fn load_passwords(dir: &Path) -> Vec<(String, String)> {
 }
 
 /// Java portátiles: cada carpeta de `javas/` (o una por debajo).
-fn find_javas(dir: &Path) -> Vec<javas::Found> {
+pub fn find_javas(dir: &Path) -> Vec<javas::Found> {
     let mut out: Vec<javas::Found> = Vec::new();
     let subdirs = |d: &Path| -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -140,7 +170,7 @@ fn find_javas(dir: &Path) -> Vec<javas::Found> {
     out
 }
 
-fn find_jars(dir: &Path) -> Vec<PathBuf> {
+pub fn find_jars(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(d) = dirs.pop() {
@@ -152,14 +182,18 @@ fn find_jars(dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    // Por familia y versión (mysql-connector-java-5.1 antes que mysql-connector-j-8).
+    sort_jars(&mut v);
+    v
+}
+
+/// Por familia y versión (mysql-connector-java-5.1 antes que mysql-connector-j-8).
+pub fn sort_jars(v: &mut [PathBuf]) {
     v.sort_by_key(|p| {
         let n = name(p).to_lowercase();
         let family = ["mssql", "sqljdbc", "mysql", "mariadb"].iter().position(|f| n.contains(f)).unwrap_or(9);
         let (ver, jre) = autoajuste::mssql_jar(&n).unwrap_or_else(|| (version_of(&n), 0));
         (family, ver, jre, n)
     });
-    v
 }
 
 fn version_of(n: &str) -> Vec<u32> {
@@ -167,7 +201,7 @@ fn version_of(n: &str) -> Vec<u32> {
 }
 
 /// Drivers del tipo de la URL (por el nombre del jar).
-fn jars_for(url: &str, jars: &[PathBuf]) -> Vec<usize> {
+pub fn jars_for(url: &str, jars: &[PathBuf]) -> Vec<usize> {
     let Some(t) = app::template_for(url) else { return (0..jars.len()).collect() };
     let hints: &[&str] = match t {
         "SQL Server" => &["mssql", "sqljdbc"],
@@ -184,8 +218,8 @@ fn jars_for(url: &str, jars: &[PathBuf]) -> Vec<usize> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usize, jar: &Path, ki: usize, pass: &[(String, String)], fix: bool) -> Cell {
-    let mut cell = Cell { conn: ci, java: ji, jar: ki, ok: None, ms: String::new(), fixes: Vec::new(), msg: String::new(), product: String::new() };
+fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usize, jar: &Path, ki: usize, password: &str, fix: bool) -> Cell {
+    let mut cell = Cell { conn: ci, java: ji, jar: ki, ok: None, ms: String::new(), fixes: Vec::new(), changes: Vec::new(), msg: String::new(), product: String::new() };
     // Driver para un Java más nuevo: ni se intenta.
     if let (Some((_, jre)), Some(m)) = (autoajuste::mssql_jar(&name(jar)), java.major()) {
         if jre > m {
@@ -197,12 +231,11 @@ fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usi
     c.jars = vec![jar.display().to_string()];
     c.driver.clear();
     c.timeout = c.timeout.clamp(3, 15);
-    let password = pass.iter().find(|(k, _)| *k == conn.id || k.eq_ignore_ascii_case(&conn.name)).map(|(_, v)| v.clone()).or_else(|| std::env::var("CONECTOR_CLAVE").ok()).unwrap_or_default();
     let settings = store::Settings { java: java.home.display().to_string(), ..store::Settings::default() };
     let mut b = bridge::Bridge::new(bridge::Config { java: settings.java.clone(), jvm_opts: String::new() }, Arc::new(|| {}));
     let mut tried: Vec<&'static str> = Vec::new();
     loop {
-        let (ok, pairs) = crate::cli_attempt(&mut b, &c, &password, dir);
+        let (ok, pairs) = crate::cli_attempt(&mut b, &c, password, dir);
         let get = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap_or_default();
         if ok {
             cell.ok = Some(true);
@@ -226,6 +259,7 @@ fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usi
             autoajuste::apply(&mut c, ch);
         }
         cell.fixes.push(f.text());
+        cell.changes.extend(f.changes);
     }
 }
 
@@ -233,7 +267,7 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn report(conns: &[store::Conn], javas: &[javas::Found], jars: &[PathBuf], cells: &[Cell], fix: bool) -> String {
+pub fn report(conns: &[store::Conn], javas: &[javas::Found], jars: &[PathBuf], cells: &[Cell], fix: bool) -> String {
     let mut h = String::from(
         r#"<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Matriz de conexiones</title><style>

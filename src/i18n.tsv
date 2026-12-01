@@ -487,3 +487,33 @@ el servidor solo acepta TLS 1.0	the server only accepts TLS 1.0	le serveur n’a
 Diagnóstico de TLS (hecho por conector):	TLS diagnosis (made by conector):	Diagnostic TLS (fait par conector) :
 jar del driver: {viejo} → {nuevo}	driver jar: {viejo} → {nuevo}	jar du pilote : {viejo} → {nuevo}
 el driver de SQL Server no sirve con este Java y hay otro mejor	the SQL Server driver doesn’t work with this Java and there is a better one	le pilote SQL Server ne fonctionne pas avec ce Java et il y en a un meilleur
+Abrir carpeta…	Open folder…	Ouvrir un dossier…
+Abrir informe	Open report	Ouvrir le rapport
+Abrir la carpeta	Open the folder	Ouvrir le dossier
+Abrir zip…	Open zip…	Ouvrir un zip…
+Ajuste	Fix	Ajustement
+Ajuste automático	Automatic fixes	Ajustement automatique
+Buscando Java y drivers…	Looking for Java and drivers…	Recherche de Java et de pilotes…
+Clic: usar esta combinación en la conexión	Click: use this combination in the connection	Clic : utiliser cette combinaison dans la connexion
+Conexión ajustada: {driver} con {java}. Guárdala si conecta.	Connection adjusted: {driver} with {java}. Save it if it connects.	Connexion ajustée : {driver} avec {java}. Enregistrez-la si elle se connecte.
+Descargar…	Download…	Télécharger…
+Detener	Stop	Arrêter
+Incluir los Java de este equipo	Include this computer's Java	Inclure les Java de cet ordinateur
+Java portátiles (Temurin) y drivers de SQL Server y MySQL, verificados	Portable Java (Temurin) and SQL Server and MySQL drivers, verified	Java portables (Temurin) et pilotes SQL Server et MySQL, vérifiés
+Java:	Java:	Java :
+Kit	Kit	Kit
+Kit de pruebas	Test kit	Kit de test
+Kit de pruebas: {nombre}	Test kit: {nombre}	Kit de test : {nombre}
+Kit de pruebas…	Test kit…	Kit de test…
+No hay combinaciones: faltan Java o drivers de este tipo de base.	No combinations: Java or drivers for this database type are missing.	Aucune combinaison : il manque Java ou des pilotes pour ce type de base.
+No hay kit todavía: descárgalo o ábrelo de una carpeta o un zip.	No kit yet: download it or open it from a folder or a zip.	Pas encore de kit : téléchargez-le ou ouvrez-le depuis un dossier ou un zip.
+Probando {n} de {total}…	Testing {n} of {total}…	Test {n} sur {total}…
+Probar con otros Java y drivers…	Try other Java versions and drivers…	Essayer d'autres Java et pilotes…
+Probar esta conexión con cada Java y cada driver del kit	Test this connection with every Java and every driver in the kit	Tester cette connexion avec chaque Java et chaque pilote du kit
+Probar todas las combinaciones	Test every combination	Tester toutes les combinaisons
+Sin internet: copia a este equipo la carpeta del kit (o el zip conector-kit de las versiones de conector en GitHub) y ábrela aquí.	No internet: copy the kit folder to this computer (or the conector-kit zip from the conector releases on GitHub) and open it here.	Sans internet : copiez sur cet ordinateur le dossier du kit (ou le zip conector-kit des versions de conector sur GitHub) et ouvrez-le ici.
+{j} Java · {d} drivers ({m} para esta conexión)	{j} Java · {d} drivers ({m} for this connection)	{j} Java · {d} pilotes ({m} pour cette connexion)
+{ok} de {n} combinaciones conectan.	{ok} of {n} combinations connect.	{ok} combinaisons sur {n} se connectent.
+✔ Kit listo en {ruta}	✔ Kit ready in {ruta}	✔ Kit prêt dans {ruta}
+✔* = conecta tras ajustar · clic en una que conecta: usarla	✔* = connects after fixes · click one that connects to use it	✔* = se connecte après ajustement · cliquez sur une qui se connecte pour l'utiliser
+✖ En {ruta} no hay carpetas javas ni drivers.	✖ {ruta} has no javas or drivers folder.	✖ {ruta} ne contient ni dossier javas ni dossier drivers.

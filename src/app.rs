@@ -14,6 +14,8 @@ use crate::server;
 use crate::estilo::Paleta;
 use crate::store::{self, Catalog, Conn, Entry, SaveError, Secrets, Settings};
 use eframe::egui::*;
+
+mod kitwin;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -766,6 +768,10 @@ pub struct App {
     dialog: (Sender<Picked>, Receiver<Picked>),
     java_dl: Option<javadl::Shared>,
     driver_dl: Option<(javadl::Shared, bool)>,
+    /// Ventana «Kit de pruebas» (`kitwin`).
+    kit: kitwin::KitWin,
+    /// Clic en la lista: conexión que se abrirá si no llega un doble clic.
+    click_connect: Option<(String, Instant)>,
     server: Option<server::Server>,
     server_err: Option<String>,
     /// Certificado del servicio (ruta, huella) si va con TLS.
@@ -855,6 +861,8 @@ impl App {
             javas_started: false,
             java_dl: None,
             driver_dl: None,
+            kit: kitwin::KitWin::default(),
+            click_connect: None,
             server: None,
             server_err: None,
             server_cert: None,
@@ -1221,18 +1229,9 @@ impl App {
         let Some(fix) = self.diagnose_form(e, &self.auto.tried) else { return false };
         let Some(f) = &mut self.form else { return false };
         self.auto.tried.push(fix.key);
-        use crate::autoajuste::Change;
         for c in &fix.changes {
-            match c {
-                Change::Param(k, v) => set_conn_param(&mut f.conn.url, &mut f.props, k, *v),
-                Change::Legacy => f.conn.legacy_tls = true,
-                Change::ClearDriver => f.conn.driver.clear(),
-                Change::Java(home, _) => self.auto.switch_java = Some(home.clone()),
-                Change::Jars(text, _, _) => {
-                    f.jars = text.clone();
-                    // La clase la pone el jar nuevo (la del viejo puede no existir).
-                    f.conn.driver.clear();
-                }
+            if let Some(home) = kitwin::apply_to_form(f, c) {
+                self.auto.switch_java = Some(home);
             }
         }
         self.auto.applied.push(fix.text());
@@ -2727,13 +2726,24 @@ impl App {
                 self.select(id.clone());
                 self.show_form = false;
             }
-            let connected = self.console.session_conn == id && (self.console.session.is_some() || self.console.opening.is_some());
-            if !connected && self.console.running.is_none() && self.form.as_ref().is_some_and(|f| f.conn.id == id) {
-                self.connect();
-            }
+            // Conectar cuando ya no puede ser un doble clic (el doble clic solo abre sus datos).
+            self.click_connect = Some((id, Instant::now()));
         }
         if details {
+            self.click_connect = None;
             self.show_form = true;
+        }
+        if let Some((id, at)) = self.click_connect.clone() {
+            let wait = Duration::from_secs_f64(ui.ctx().options(|o| o.input_options.max_double_click_delay));
+            if at.elapsed() < wait {
+                ui.ctx().request_repaint_after(wait - at.elapsed());
+            } else {
+                self.click_connect = None;
+                let connected = self.console.session_conn == id && (self.console.session.is_some() || self.console.opening.is_some());
+                if !connected && self.console.running.is_none() && self.form.as_ref().is_some_and(|f| f.conn.id == id) {
+                    self.connect();
+                }
+            }
         }
     }
 
@@ -3018,18 +3028,25 @@ impl App {
         let title = if self.test_name.trim().is_empty() { t!("Prueba de conexión").to_owned() } else { tf!("Prueba de conexión: {nombre}", nombre = self.test_name.trim()) };
         let max_h = (ctx.content_rect().height() * 0.6).max(120.0);
         let mut again = false;
+        let mut kit = false;
         Window::new(title).id(win_id(Win::Test)).open(&mut open).collapsible(false).resizable(true).default_width(620.0).show(ctx, |ui| {
             self.test_result(ui, max_h);
             if !matches!(self.test, TestState::Running { .. }) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     again = ui.add_enabled(self.form.is_some(), IconButton::new(Icon::Live, Tone::Live).label(t!("Probar otra vez")).framed()).clicked();
+                    if matches!(self.test, TestState::Err(_)) && ui.add_enabled(self.form.is_some(), IconButton::new(Icon::Target, Tone::Tool).label(t!("Probar con otros Java y drivers…")).framed()).on_hover_text(t!("Probar esta conexión con cada Java y cada driver del kit")).clicked() {
+                        kit = true;
+                    }
                     if ui.add(IconButton::text_only(t!("Cerrar"), Tone::Neutral).framed()).clicked() {
                         self.test = TestState::Idle;
                     }
                 });
             }
         });
+        if kit {
+            self.open_kit();
+        }
         if again {
             self.test();
         } else if !open {
@@ -4205,6 +4222,9 @@ impl App {
                     if ui.add_enabled(!busy, IconButton::new(Icon::Live, Tone::Live).label(t!("Probar conexión"))).on_hover_text("Ctrl+T").clicked() {
                         self.test();
                     }
+                    if ui.add(IconButton::new(Icon::Target, Tone::Tool).label(t!("Kit de pruebas…"))).on_hover_text(t!("Probar esta conexión con cada Java y cada driver del kit")).clicked() {
+                        self.open_kit();
+                    }
                     if ui.button(t!("Cerrar")).clicked() {
                         self.show_form = false;
                     }
@@ -4218,6 +4238,7 @@ impl App {
     fn is_open(&self, w: Win) -> bool {
         match w {
             Win::Delete => self.confirm_delete,
+            Win::Kit => self.kit.open,
             Win::Export => self.export_dialog.is_some(),
             // Con una importación en marcha la ventana no se cierra.
             Win::Import => self.import_dialog.is_some() && self.import_job.is_none(),
@@ -4236,6 +4257,10 @@ impl App {
     fn close(&mut self, w: Win) {
         match w {
             Win::Delete => self.confirm_delete = false,
+            Win::Kit => {
+                self.kit.open = false;
+                self.kit.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Win::Export => self.export_dialog = None,
             Win::Import => self.import_dialog = None,
             Win::History => self.console.show_history = false,
@@ -4267,7 +4292,7 @@ impl App {
             return;
         }
         // Orden de prioridad si no se sabe cuál está delante.
-        let open: Vec<Win> = [Win::Delete, Win::BigEdit, Win::Preview, Win::Keys, Win::Updater, Win::Test, Win::Export, Win::Import, Win::History, Win::Settings, Win::Form].into_iter().filter(|w| self.is_open(*w)).collect();
+        let open: Vec<Win> = [Win::Delete, Win::BigEdit, Win::Preview, Win::Keys, Win::Updater, Win::Test, Win::Kit, Win::Export, Win::Import, Win::History, Win::Settings, Win::Form].into_iter().filter(|w| self.is_open(*w)).collect();
         let Some(first) = open.first().copied() else { return };
         let top = ctx.memory(|m| m.areas().top_layer_id(Order::Middle)).map(|l| l.id);
         let target = if self.confirm_delete { Win::Delete } else { open.iter().copied().find(|w| Some(win_id(*w)) == top).unwrap_or(first) };
@@ -4376,6 +4401,14 @@ impl App {
             }
             if std::env::var_os("CONECTOR_AJUSTES").is_some() {
                 self.show_settings = true;
+            }
+            // CONECTOR_KIT=1 abre «Kit de pruebas» y prueba todas las combinaciones; =ver solo la abre.
+            if let Ok(k) = std::env::var("CONECTOR_KIT") {
+                self.open_kit();
+                if k != "ver" {
+                    self.kit_start(ctx);
+                }
+                CAPTURE_WAIT.store(40, std::sync::atomic::Ordering::Relaxed);
             }
             if std::env::var_os("CONECTOR_HISTORIAL").is_some() {
                 self.console.show_history = true;
@@ -4495,6 +4528,11 @@ impl App {
             || self.pending.values().any(|p| matches!(p, Pending::Meta(_) | Pending::Editable(_)))
             // Ventanas abiertas por la prueba: esperar a que terminen de aparecer.
             || capture_wait_tick();
+        // CONECTOR_KIT: la matriz tarda; esperar a que termine (sin límite de fotogramas).
+        if self.kit.open && self.kit.busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         if self.debug_frames < 30 || (busy && (self.debug_frames < 900 || (self.debug_frames >= 10_000 && self.debug_frames < 30_000))) {
             ctx.request_repaint();
             return;
@@ -4605,6 +4643,7 @@ fn open_in_file_manager(dir: &std::path::Path) -> std::io::Result<()> {
 /// Ventanas que Escape puede cerrar.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Win {
+    Kit,
     Delete,
     Export,
     Import,
@@ -5094,6 +5133,9 @@ impl eframe::App for App {
         }
         if !matches!(self.test, TestState::Idle) {
             self.test_window(&ctx);
+        }
+        if self.kit.open {
+            self.kit_window(&ctx);
         }
         self.about_window(&ctx);
         if self.show_settings {

@@ -63,7 +63,7 @@ fn powershell(script: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Result<(), Str
 }
 
 /// Descomprime `archive` en `dir` con tar (o Expand-Archive en Windows si no hay tar).
-fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
+pub(crate) fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
     match run(system_tool("tar").arg("-xf").arg(archive).arg("-C").arg(dir)) {
         #[cfg(windows)]
         Err(e) if e.starts_with(NOT_FOUND) => powershell(

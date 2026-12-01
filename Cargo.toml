@@ -20,6 +20,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 sha2 = "0.11.1"
 # Leer el jar de un driver añadido a mano (qué clase JDBC trae): javadl::driver_classes.
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+sha1 = "0.11"
 
 # Menú nativo de macOS (Acerca de, Ajustes, Salir…): ver src/macmenu.rs.
 [target.'cfg(target_os = "macos")'.dependencies]
