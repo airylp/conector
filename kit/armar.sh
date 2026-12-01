@@ -21,7 +21,10 @@ dest=$(cd "$dest" && pwd)
 # Drivers (grupo:artefacto:versión). SQL Server: una por versión mayor (jre8 sirve
 # desde Java 8; jre11 desde 11). MySQL: 5.1 (servidores 5.x), 8.0, 8.4 y la última.
 MSSQL="6.4.0.jre8 7.4.1.jre8 8.4.1.jre8 9.4.1.jre8 10.2.3.jre8 11.2.3.jre8 12.10.2.jre8 12.10.2.jre11 13.6.3.jre8 13.6.3.jre11"
-MYSQL_ULTIMO=$(curl -fsS https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/maven-metadata.xml | sed -n 's:.*<release>\(.*\)</release>.*:\1:p')
+MYSQL_ULTIMO=$(curl -fsS -m 30 https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/maven-metadata.xml | sed -n 's:.*<release>\(.*\)</release>.*:\1:p') || true
+# Sin red hacia Maven: la última que haya en la caché.
+[ -n "$MYSQL_ULTIMO" ] || MYSQL_ULTIMO=$(ls "$cache" 2>/dev/null | sed -n 's/^mysql-connector-j-\(.*\)\.jar$/\1/p' | sort -V | tail -1)
+[ -n "$MYSQL_ULTIMO" ] || { echo "✖ no se pudo saber la última versión de MySQL Connector/J"; exit 1; }
 DRIVERS="mysql:mysql-connector-java:5.1.49 com.mysql:mysql-connector-j:8.0.33 com.mysql:mysql-connector-j:8.4.0 com.mysql:mysql-connector-j:$MYSQL_ULTIMO"
 for v in $MSSQL; do DRIVERS="$DRIVERS com.microsoft.sqlserver:mssql-jdbc:$v"; done
 
@@ -46,10 +49,23 @@ done
 echo "== Java ($os)"
 for v in $JAVAS; do
     api="https://api.adoptium.net/v3/assets/latest/$v/hotspot?architecture=x64&image_type=jre&os=$os"
-    info=$(curl -fsSL "$api")
-    name=$(printf '%s' "$info" | sed -n 's/.*"name" *: *"\(OpenJDK[^"]*\.\(zip\|tar\.gz\)\)".*/\1/p' | head -1)
-    link=$(printf '%s' "$info" | sed -n 's/.*"link" *: *"\(https[^"]*\.\(zip\|tar\.gz\)\)".*/\1/p' | head -1)
-    sum=$(printf '%s' "$info" | sed -n 's/.*"checksum" *: *"\([0-9a-f]\{64\}\)".*/\1/p' | head -1)
+    name= link= sum=
+    if info=$(curl -fsSL -m 60 "$api"); then
+        # Solo el objeto "package" (el zip/tar.gz); "installer" trae otra suma.
+        info=$(printf '%s' "$info" | tr -d '\n' | sed -n 's/.*"package" *: *{\([^}]*\)}.*/\1/p')
+        info=$(printf '%s' "$info" | tr ',' '\n')
+        name=$(printf '%s' "$info" | sed -n 's/.*"name" *: *"\(OpenJDK[^"]*\.\(zip\|tar\.gz\)\)".*/\1/p' | head -1)
+        link=$(printf '%s' "$info" | sed -n 's/.*"link" *: *"\(https[^"]*\.\(zip\|tar\.gz\)\)".*/\1/p' | head -1)
+        sum=$(printf '%s' "$info" | sed -n 's/.*"checksum" *: *"\([0-9a-f]\{64\}\)".*/\1/p' | head -1)
+    fi
+    if [ -z "$name" ] || [ -z "$link" ] || [ -z "$sum" ]; then
+        # Sin la API de Adoptium: la última versión publicada en GitHub (adoptium/temurinN-binaries).
+        case "$os" in windows) ext=zip ;; *) ext=tar.gz ;; esac
+        link=$(curl -fsSL -m 60 "https://api.github.com/repos/adoptium/temurin$v-binaries/releases/latest" \
+            | sed -n "s/.*\"browser_download_url\" *: *\"\(https[^\"]*jre_x64_${os}_hotspot[^\"]*\.$ext\)\".*/\1/p" | head -1) || true
+        name=${link##*/}
+        sum=$( [ -n "$link" ] && curl -fsSL -m 60 "$link.sha256.txt" | cut -c1-64) || true
+    fi
     [ -n "$name" ] && [ -n "$link" ] && [ -n "$sum" ] || { echo "✖ Java $v: sin datos de Adoptium"; exit 1; }
     if [ ! -f "$cache/$name" ]; then
         curl -fsSL -o "$cache/$name.part" "$link"
