@@ -1,0 +1,27 @@
+Kit de pruebas de conexión de conector
+=======================================
+
+Prueba cada conexión con cada Java y cada driver, y dice qué combinaciones
+conectan, cuáles conectan tras un ajuste automático (TLS antiguo, certificado,
+cifrado…) y por qué fallan las demás. No necesita internet ni instalar nada.
+
+1. En «conexiones» edita los archivos .conexion (o copia los de tu catálogo de
+   conector) con servidor, puerto, base y usuario. Borra los que no uses.
+2. En «claves.txt» pon la contraseña de cada una: id=contraseña (el id es el
+   nombre del archivo sin .conexion).
+3. Ejecuta probar-todo.cmd (Windows) o ./probar-todo.sh (Linux).
+4. Se abre informe.html: filas = drivers, columnas = Java.
+     ✔   conecta tal cual
+     ✔*  conecta tras ajustar (pasa el ratón por encima para ver qué)
+     ✖   falla (debajo de la tabla, cada error distinto con su detalle y,
+         en SQL Server, el diagnóstico de TLS)
+     —   no aplica (el driver pide un Java más nuevo)
+   También queda informe.tsv para abrir en una hoja de cálculo.
+
+Carpetas: javas/ (Java 8, 11, 17, 21 y 25 portátiles de Adoptium), drivers/
+(SQL Server mssql-jdbc 6.4 a 13.6; MySQL Connector/J 5.1, 8.0, 8.4 y la última).
+Puedes añadir más: cualquier carpeta de Java dentro de javas/ y cualquier .jar
+en drivers/ (a cada conexión le tocan los de su tipo por el nombre del jar).
+
+Lo que se ajusta no se guarda en ningún sitio: para usarlo, configúralo igual
+en la conexión de conector.

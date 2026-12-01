@@ -1,0 +1,4 @@
+nombre=SQL Server 2025
+url=jdbc:sqlserver://127.0.0.1:14325;databaseName=master
+usuario=sa
+timeout=10

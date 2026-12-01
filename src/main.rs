@@ -16,6 +16,7 @@ mod javadl;
 mod javas;
 #[cfg(target_os = "macos")]
 mod macmenu;
+mod matriz;
 mod proto;
 mod server;
 mod sql;
@@ -46,6 +47,11 @@ Uso:
                              --ajustar corrige sola lo que sepa (TLS, certificado,
                              driver…) y reintenta, como la interfaz; --guardar
                              guarda esos cambios si así conecta
+  conector --matriz DIR [--sin-ajustar]
+                             prueba cada conexión de DIR/conexiones/*.conexion con
+                             cada Java de DIR/javas/ y cada driver de DIR/drivers/
+                             (los de su tipo); deja DIR/informe.html e informe.tsv.
+                             Contraseñas: DIR/claves.txt (id=clave) o CONECTOR_CLAVE
   conector --catalogo        ruta del catálogo
   conector --frase           crea o desbloquea la frase común del catálogo en este
                              equipo (la lee de CONECTOR_FRASE o de la entrada)
@@ -95,6 +101,13 @@ fn main() -> ExitCode {
         Some("--frase") => passphrase(),
         Some("--clave") => match args.get(1) {
             Some(id) => shared_password(id),
+            None => {
+                eprintln!("{HELP}");
+                ExitCode::from(2)
+            }
+        },
+        Some("--matriz") => match args.get(1) {
+            Some(dir) => matriz::run(std::path::Path::new(dir), !args.iter().any(|a| a == "--sin-ajustar")),
             None => {
                 eprintln!("{HELP}");
                 ExitCode::from(2)
@@ -312,7 +325,7 @@ fn cli_test(id: &str, fix: bool, keep: bool) -> ExitCode {
     let mut b = new_bridge(&s);
     loop {
         let (ok, pairs) = cli_attempt(&mut b, &conn, &pass, &cat.dir);
-        let next = if ok || !fix || tried.len() >= 5 { None } else { cli_fix(&s, &cat.dir, &conn, &pairs, &tried) };
+        let next = if ok || !fix || tried.len() >= 5 { None } else { cli_fix(&s, &cat.dir, &conn, &pairs, &tried, true, true) };
         let Some(f) = next else {
             tunnel::close_all();
             println!("{}\t{}", if ok { "OK" } else { "ERROR" }, conn.name);
@@ -348,15 +361,20 @@ fn cli_test(id: &str, fix: bool, keep: bool) -> ExitCode {
 }
 
 /// Arreglo de `autoajuste` para el error de un intento.
-fn cli_fix(s: &store::Settings, catalog: &std::path::Path, conn: &store::Conn, pairs: &[(String, String)], tried: &[&'static str]) -> Option<autoajuste::Fix> {
+/// `other_jars`/`other_java`: si puede proponer otro jar u otro Java (la matriz
+/// prueba cada combinación tal cual).
+pub(crate) fn cli_fix(s: &store::Settings, catalog: &std::path::Path, conn: &store::Conn, pairs: &[(String, String)], tried: &[&'static str], other_jars: bool, other_java: bool) -> Option<autoajuste::Fix> {
     let err: String = pairs.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
     let props: String = conn.props.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     let template = app::template_for(&conn.url);
     let java = bridge::java_major(&s.java);
-    let swap = if template == Some("SQL Server") { autoajuste::jar_change(conn, catalog, java) } else { None };
+    let swap = if other_jars && template == Some("SQL Server") { autoajuste::jar_change(conn, catalog, java) } else { None };
     let state = autoajuste::State { template, url: &conn.url, props: &props, legacy: conn.legacy_tls, driver: &conn.driver, swap };
     let current = bridge::java_path(&s.java);
     let java_for = |n: u32| {
+        if !other_java {
+            return None;
+        }
         let mut all = javas::find();
         all.retain(|j| j.major().is_some_and(|m| m >= n) && bridge::java_path(&j.home.to_string_lossy()) != current);
         all.sort_by_key(|j| j.major());
@@ -366,7 +384,7 @@ fn cli_fix(s: &store::Settings, catalog: &std::path::Path, conn: &store::Conn, p
 }
 
 /// Un intento de `probar`: (conectó, pares de la respuesta).
-fn cli_attempt(b: &mut bridge::Bridge, conn: &store::Conn, pass: &str, catalog: &std::path::Path) -> (bool, Vec<(String, String)>) {
+pub(crate) fn cli_attempt(b: &mut bridge::Bridge, conn: &store::Conn, pass: &str, catalog: &std::path::Path) -> (bool, Vec<(String, String)>) {
     let fields = match bridge::conn_fields(conn, pass, catalog) {
         Ok(f) => f,
         Err(err) => return (false, vec![("mensaje".into(), err)]),

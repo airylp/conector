@@ -1,0 +1,4 @@
+nombre=SQL Server 2022
+url=jdbc:sqlserver://127.0.0.1:14322;databaseName=master
+usuario=sa
+timeout=10

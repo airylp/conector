@@ -1,0 +1,3 @@
+# id de la conexión (nombre del archivo sin .conexion) = contraseña
+# sqlserver=MiClave
+# mysql=MiClave

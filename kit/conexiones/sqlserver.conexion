@@ -1,0 +1,5 @@
+# Edita servidor, puerto, base y usuario; la contraseña va en claves.txt.
+nombre=SQL Server
+url=jdbc:sqlserver://SERVIDOR:1433;databaseName=master
+usuario=sa
+timeout=10

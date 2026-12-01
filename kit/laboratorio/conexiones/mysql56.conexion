@@ -1,0 +1,4 @@
+nombre=MySQL 5.6
+url=jdbc:mysql://127.0.0.1:13356/mysql
+usuario=root
+timeout=10

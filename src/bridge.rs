@@ -411,6 +411,9 @@ fn helper_jar() -> Result<PathBuf, String> {
     JAR.hash(&mut h);
     let dir = crate::store::config_dir().ok_or("sin carpeta de configuración")?.join("auxiliar");
     let path = dir.join(format!("{:016x}.jar", h.finish()));
+    // Varios Bridge a la vez (matriz, servicio) no deben escribirlo a la par.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(JAR.len() as u64) {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         crate::store::write_atomic(&path, JAR, false).map_err(|e| e.to_string())?;

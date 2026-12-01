@@ -1,0 +1,4 @@
+nombre=MySQL 5.7
+url=jdbc:mysql://127.0.0.1:13357/mysql
+usuario=root
+timeout=10

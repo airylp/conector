@@ -1,0 +1,5 @@
+# Edita servidor, puerto, base y usuario; la contraseña va en claves.txt.
+nombre=MySQL
+url=jdbc:mysql://SERVIDOR:3306/mysql
+usuario=root
+timeout=10

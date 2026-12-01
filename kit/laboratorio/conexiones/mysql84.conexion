@@ -1,0 +1,4 @@
+nombre=MySQL 8.4
+url=jdbc:mysql://127.0.0.1:13384/mysql
+usuario=root
+timeout=10

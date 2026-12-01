@@ -1,0 +1,4 @@
+nombre=MySQL 9
+url=jdbc:mysql://127.0.0.1:13390/mysql
+usuario=root
+timeout=10

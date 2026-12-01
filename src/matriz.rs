@@ -1,0 +1,308 @@
+//! `conector --matriz DIR`: prueba cada conexión con cada Java y cada driver
+//! de un kit y deja un informe (HTML y TSV). Sirve para el kit de campo (equipo
+//! sin internet, servidor real) y para el laboratorio con Docker.
+//!
+//! DIR/conexiones/*.conexion  conexiones (mismo formato que el catálogo)
+//! DIR/javas/*                Java portátiles (JRE o JDK descomprimidos)
+//! DIR/drivers/*.jar          drivers; a cada conexión le tocan los de su tipo
+//! DIR/claves.txt             opcional: id=contraseña (si no, CONECTOR_CLAVE)
+
+use crate::{app, autoajuste, bridge, javadl, javas, store};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+/// Resultado de una combinación.
+struct Cell {
+    conn: usize,
+    java: usize,
+    jar: usize,
+    /// `None` = no aplica (el driver pide un Java más nuevo).
+    ok: Option<bool>,
+    ms: String,
+    fixes: Vec<String>,
+    msg: String,
+    product: String,
+}
+
+pub fn run(dir: &Path, fix: bool) -> ExitCode {
+    let conns = load_conns(dir);
+    let javas = find_javas(&dir.join("javas"));
+    let jars = find_jars(&dir.join("drivers"));
+    if conns.is_empty() || javas.is_empty() {
+        eprintln!("Faltan conexiones en {} o Java en {}", dir.join("conexiones").display(), dir.join("javas").display());
+        return ExitCode::from(2);
+    }
+    let pass = load_passwords(dir);
+    // Trabajo: conexión × Java × driver de su tipo.
+    let mut work = Vec::new();
+    for (ci, c) in conns.iter().enumerate() {
+        for ji in 0..javas.len() {
+            for ki in jars_for(&c.url, &jars) {
+                work.push((ci, ji, ki));
+            }
+        }
+    }
+    eprintln!("{} conexiones × {} Java × drivers = {} pruebas", conns.len(), javas.len(), work.len());
+    let queue = Arc::new(Mutex::new(work.into_iter()));
+    let cells = Arc::new(Mutex::new(Vec::<Cell>::new()));
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            let (queue, cells, conns, javas, jars, pass) = (queue.clone(), cells.clone(), &conns, &javas, &jars, &pass);
+            sc.spawn(move || {
+                loop {
+                    let Some((ci, ji, ki)) = queue.lock().unwrap().next() else { break };
+                    let cell = probe(dir, &conns[ci], ci, &javas[ji], ji, &jars[ki], ki, pass, fix);
+                    let mark = match cell.ok {
+                        Some(true) if cell.fixes.is_empty() => "OK",
+                        Some(true) => "OK+ajuste",
+                        Some(false) => "ERROR",
+                        None => "n/a",
+                    };
+                    eprintln!("{mark:9} {} · {} · {}", conns[ci].name, javas[ji].label(), name(&jars[ki]));
+                    cells.lock().unwrap().push(cell);
+                }
+            });
+        }
+    });
+    let mut cells = std::mem::take(&mut *cells.lock().unwrap());
+    cells.sort_by_key(|c| (c.conn, c.jar, c.java));
+    let tsv = dir.join("informe.tsv");
+    let html = dir.join("informe.html");
+    let mut t = String::from("conexion\tjava\tdriver\tresultado\tms\tajustes\tservidor\tmensaje\n");
+    for c in &cells {
+        let r = match c.ok {
+            Some(true) => "OK",
+            Some(false) => "ERROR",
+            None => "n/a",
+        };
+        t.push_str(&format!("{}\t{}\t{}\t{r}\t{}\t{}\t{}\t{}\n", conns[c.conn].name, javas[c.java].label(), name(&jars[c.jar]), c.ms, c.fixes.join(" | "), c.product, c.msg.replace(['\n', '\t'], " ")));
+    }
+    let _ = std::fs::write(&tsv, t);
+    let _ = std::fs::write(&html, report(&conns, &javas, &jars, &cells, fix));
+    println!("Informe: {}", html.display());
+    let ok = cells.iter().filter(|c| c.ok == Some(true)).count();
+    println!("{ok} de {} combinaciones conectan", cells.iter().filter(|c| c.ok.is_some()).count());
+    if ok > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn load_conns(dir: &Path) -> Vec<store::Conn> {
+    let mut v: Vec<store::Conn> = std::fs::read_dir(dir.join("conexiones"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "conexion"))
+        .filter_map(|p| {
+            let id = p.file_stem()?.to_string_lossy().into_owned();
+            Some(store::Conn::from_text(&id, &std::fs::read_to_string(&p).ok()?))
+        })
+        .collect();
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    v
+}
+
+fn load_passwords(dir: &Path) -> Vec<(String, String)> {
+    std::fs::read_to_string(dir.join("claves.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+/// Java portátiles: cada carpeta de `javas/` (o una por debajo).
+fn find_javas(dir: &Path) -> Vec<javas::Found> {
+    let mut out: Vec<javas::Found> = Vec::new();
+    let subdirs = |d: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        v.sort();
+        v
+    };
+    for d in subdirs(dir) {
+        let homes: Vec<PathBuf> = match javas::home_of(&d) {
+            Some(h) => vec![h],
+            None => subdirs(&d).iter().filter_map(|x| javas::home_of(x)).collect(),
+        };
+        for h in homes {
+            if !out.iter().any(|j| j.home == h) {
+                out.push(javas::describe(&h, "kit"));
+            }
+        }
+    }
+    out.sort_by_key(|j| (j.major(), j.version.clone()));
+    out
+}
+
+fn find_jars(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for p in std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()) {
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")) {
+                v.push(p);
+            }
+        }
+    }
+    // Por familia y versión (mysql-connector-java-5.1 antes que mysql-connector-j-8).
+    v.sort_by_key(|p| {
+        let n = name(p).to_lowercase();
+        let family = ["mssql", "sqljdbc", "mysql", "mariadb"].iter().position(|f| n.contains(f)).unwrap_or(9);
+        let (ver, jre) = autoajuste::mssql_jar(&n).unwrap_or_else(|| (version_of(&n), 0));
+        (family, ver, jre, n)
+    });
+    v
+}
+
+fn version_of(n: &str) -> Vec<u32> {
+    n.split(|c: char| !c.is_ascii_digit()).filter(|d| !d.is_empty()).filter_map(|d| d.parse().ok()).collect()
+}
+
+/// Drivers del tipo de la URL (por el nombre del jar).
+fn jars_for(url: &str, jars: &[PathBuf]) -> Vec<usize> {
+    let Some(t) = app::template_for(url) else { return (0..jars.len()).collect() };
+    let hints: &[&str] = match t {
+        "SQL Server" => &["mssql", "sqljdbc"],
+        "MySQL" => &["mysql"],
+        _ => &[],
+    };
+    let hint = javadl::jar_hint(t);
+    (0..jars.len())
+        .filter(|&i| {
+            let n = name(&jars[i]).to_lowercase();
+            hints.iter().any(|h| n.contains(h)) || hint.is_some_and(|h| n.contains(h))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe(dir: &Path, conn: &store::Conn, ci: usize, java: &javas::Found, ji: usize, jar: &Path, ki: usize, pass: &[(String, String)], fix: bool) -> Cell {
+    let mut cell = Cell { conn: ci, java: ji, jar: ki, ok: None, ms: String::new(), fixes: Vec::new(), msg: String::new(), product: String::new() };
+    // Driver para un Java más nuevo: ni se intenta.
+    if let (Some((_, jre)), Some(m)) = (autoajuste::mssql_jar(&name(jar)), java.major()) {
+        if jre > m {
+            cell.msg = format!("el driver necesita Java {jre}");
+            return cell;
+        }
+    }
+    let mut c = conn.clone();
+    c.jars = vec![jar.display().to_string()];
+    c.driver.clear();
+    c.timeout = c.timeout.clamp(3, 15);
+    let password = pass.iter().find(|(k, _)| *k == conn.id || k.eq_ignore_ascii_case(&conn.name)).map(|(_, v)| v.clone()).or_else(|| std::env::var("CONECTOR_CLAVE").ok()).unwrap_or_default();
+    let settings = store::Settings { java: java.home.display().to_string(), ..store::Settings::default() };
+    let mut b = bridge::Bridge::new(bridge::Config { java: settings.java.clone(), jvm_opts: String::new() }, Arc::new(|| {}));
+    let mut tried: Vec<&'static str> = Vec::new();
+    loop {
+        let (ok, pairs) = crate::cli_attempt(&mut b, &c, &password, dir);
+        let get = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        if ok {
+            cell.ok = Some(true);
+            cell.ms = get("ms");
+            cell.product = format!("{} {}", get("producto"), get("version")).trim().to_owned();
+            return cell;
+        }
+        let next = if fix && tried.len() < 5 { crate::cli_fix(&settings, dir, &c, &pairs, &tried, false, false) } else { None };
+        let Some(f) = next else {
+            cell.ok = Some(false);
+            let diag = get("diagnostico_tls");
+            cell.msg = get("mensaje");
+            if !diag.is_empty() {
+                cell.msg.push_str("\n\nDiagnóstico de TLS:\n");
+                cell.msg.push_str(&diag);
+            }
+            return cell;
+        };
+        tried.push(f.key);
+        for ch in &f.changes {
+            autoajuste::apply(&mut c, ch);
+        }
+        cell.fixes.push(f.text());
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn report(conns: &[store::Conn], javas: &[javas::Found], jars: &[PathBuf], cells: &[Cell], fix: bool) -> String {
+    let mut h = String::from(
+        r#"<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Matriz de conexiones</title><style>
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#18181b;--mut:#71717a;--line:#e4e4e7;--ok:#16a34a;--okbg:#dcfce7;--fx:#ca8a04;--fxbg:#fef9c3;--er:#dc2626;--erbg:#fee2e2;--na:#a1a1aa;--nabg:#f4f4f5}
+@media (prefers-color-scheme:dark){:root{--bg:#18181b;--fg:#f4f4f5;--mut:#a1a1aa;--line:#3f3f46;--okbg:#14532d;--fxbg:#713f12;--erbg:#7f1d1d;--nabg:#27272a;--ok:#4ade80;--fx:#facc15;--er:#f87171}}
+body{font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:24px 16px}h1{font-size:20px}h2{font-size:16px;margin-top:28px}
+p.m{color:var(--mut)}.w{overflow-x:auto}table{border-collapse:collapse}th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th{font-weight:600;white-space:nowrap}th small{font-weight:400;color:var(--mut)}td.c{text-align:center;white-space:nowrap;cursor:help}.ok{background:var(--okbg);color:var(--ok)}.fx{background:var(--fxbg);color:var(--fx)}
+.er{background:var(--erbg);color:var(--er)}.na{background:var(--nabg);color:var(--na)}details{margin:6px 0}pre{white-space:pre-wrap;font-size:12px;color:var(--mut)}
+</style></head><body><h1>Matriz de conexiones</h1>"#,
+    );
+    h.push_str(&format!(
+        "<p class=m>conector {} · {} · {} · ✔ conecta · ✔* conecta tras ajustar (pasa el ratón para ver qué) · ✖ falla · — no aplica</p>",
+        esc(crate::update::current_version().unwrap_or(env!("CARGO_PKG_VERSION"))),
+        esc(std::env::consts::OS),
+        if fix { "con ajuste automático" } else { "sin ajuste automático" }
+    ));
+    for (ci, c) in conns.iter().enumerate() {
+        h.push_str(&format!("<h2>{}</h2><p class=m>{}</p><div class=w><table><tr><th>Driver</th>", esc(&c.name), esc(&c.url)));
+        for j in javas {
+            let short = j.major().map_or_else(|| "Java ?".to_owned(), |m| format!("Java {m}"));
+            h.push_str(&format!("<th title=\"{}\">{short}<br><small>{}</small></th>", esc(&j.label()), esc(j.version.as_deref().unwrap_or(""))));
+        }
+        h.push_str("</tr>");
+        let mut jar_ids: Vec<usize> = cells.iter().filter(|x| x.conn == ci).map(|x| x.jar).collect();
+        jar_ids.dedup();
+        for ki in jar_ids {
+            h.push_str(&format!("<tr><th>{}</th>", esc(&name(&jars[ki]))));
+            for ji in 0..javas.len() {
+                let Some(x) = cells.iter().find(|x| x.conn == ci && x.java == ji && x.jar == ki) else {
+                    h.push_str("<td></td>");
+                    continue;
+                };
+                let (class, text) = match x.ok {
+                    Some(true) if x.fixes.is_empty() => ("ok", format!("✔ {} ms", x.ms)),
+                    Some(true) => ("fx", format!("✔* {} ms", x.ms)),
+                    Some(false) => ("er", "✖".to_owned()),
+                    None => ("na", "—".to_owned()),
+                };
+                let mut tip = x.product.clone();
+                for f in &x.fixes {
+                    tip.push_str("\nAjuste: ");
+                    tip.push_str(f);
+                }
+                if !x.msg.is_empty() {
+                    tip.push('\n');
+                    tip.push_str(&x.msg);
+                }
+                h.push_str(&format!("<td class=\"c {class}\" title=\"{}\">{text}</td>", esc(tip.trim())));
+            }
+            h.push_str("</tr>");
+        }
+        h.push_str("</table></div>");
+        // Errores distintos, una vez cada uno.
+        let mut seen: Vec<&str> = Vec::new();
+        for x in cells.iter().filter(|x| x.conn == ci && x.ok == Some(false)) {
+            let first = x.msg.lines().next().unwrap_or("");
+            if seen.contains(&first) {
+                continue;
+            }
+            seen.push(first);
+            let who: Vec<String> = cells
+                .iter()
+                .filter(|y| y.conn == ci && y.ok == Some(false) && y.msg.lines().next().unwrap_or("") == first)
+                .map(|y| format!("{} + {}", javas[y.java].label(), name(&jars[y.jar])))
+                .collect();
+            h.push_str(&format!("<details><summary>✖ {}</summary><pre>{}\n\nCombinaciones: {}</pre></details>", esc(first), esc(&x.msg), esc(&who.join(" · "))));
+        }
+    }
+    h.push_str("</body></html>\n");
+    h
+}

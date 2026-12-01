@@ -1,0 +1,4 @@
+nombre=SQL Server 2017
+url=jdbc:sqlserver://127.0.0.1:14317;databaseName=master
+usuario=sa
+timeout=10
