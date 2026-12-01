@@ -106,7 +106,7 @@ pub fn diagnose(s: &State, err: &str, tried: &[&'static str], java_for: impl FnO
 
     // TLS: protocolo o cifrados que Java ya no permite. «Unexpected rethrowing»
     // = el driver de SQL Server en Java 8 cuando el servidor corta el saludo TLS.
-    if has(&["no appropriate protocol", "protocol_version", "unsupported protocol", "handshake_failure", "protocol is disabled", "unexpected rethrowing", "remote host terminated the handshake", "could not establish a secure connection"]) {
+    if has(&["no appropriate protocol", "protocol_version", "unsupported protocol", "handshake_failure", "protocol is disabled", "unexpected rethrowing", "remote host terminated the handshake", "could not establish a secure connection", "unexpected_message", "conexión segura", "marca «servidor antiguo"]) {
         let sqlserver = s.template == Some("SQL Server");
         if !s.legacy {
             // Los servidores antiguos suelen tener certificado autofirmado: no verificarlo de paso.
@@ -120,6 +120,11 @@ pub fn diagnose(s: &State, err: &str, tried: &[&'static str], java_for: impl FnO
             push("tlsv1", t!("el servidor solo acepta TLS 1.0").into(), s.params(&[("sslProtocol", Some("TLSv1"))]));
         }
         push("plain", t!("el servidor sigue sin aceptar el cifrado de Java").into(), s.tls(1));
+    }
+
+    // El diagnóstico de conector vio que el servidor no cifra.
+    if e.contains("encrypt_not_sup") {
+        push("nossl", t!("el servidor no admite cifrado").into(), s.tls(1));
     }
 
     // El servidor no tiene SSL y se le exige.

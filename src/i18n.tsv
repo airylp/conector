@@ -484,3 +484,4 @@ Conectó y se guardaron en la conexión.	Connected, and they were saved to the c
 Conectó: pulsa «Guardar» para conservarlos.	Connected: press «Save» to keep them.	Connecté : appuyez sur « Enregistrer » pour les conserver.
 Siguen en el formulario sin guardar: revísalos o descártalos.	They remain in the form unsaved: review or discard them.	Ils restent dans le formulaire sans être enregistrés : vérifiez-les ou annulez-les.
 el servidor solo acepta TLS 1.0	the server only accepts TLS 1.0	le serveur n’accepte que TLS 1.0
+Diagnóstico de TLS (hecho por conector):	TLS diagnosis (made by conector):	Diagnostic TLS (fait par conector) :

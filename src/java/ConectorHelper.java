@@ -123,7 +123,16 @@ public final class ConectorHelper {
             else if (cmd.equals("cerrar")) close(id, a);
             else send("error", id, "mensaje=orden desconocida: " + cmd);
         } catch (Throwable e) {
-            sendError(id, e);
+            // SQL Server sin poder cifrar: diagnóstico propio de TLS (el driver no dice la causa).
+            String diag = null;
+            String url = a.get("url");
+            if ((cmd.equals("probar") || cmd.equals("abrir")) && url != null && url.toLowerCase(Locale.ROOT).startsWith("jdbc:sqlserver:")) {
+                String m = String.valueOf(describe(e)).toLowerCase(Locale.ROOT);
+                if (m.contains("secure connection") || m.contains("ssl") || m.contains("tls")) {
+                    try { diag = TdsProbe.run(url, props); } catch (Throwable x) { diag = "no se pudo diagnosticar: " + x; }
+                }
+            }
+            sendError(id, e, diag);
         }
     }
 
@@ -1043,8 +1052,13 @@ public final class ConectorHelper {
     // ---------- protocolo ----------
 
     static void sendError(String id, Throwable e) {
+        sendError(id, e, null);
+    }
+
+    static void sendError(String id, Throwable e, String diag) {
         List<String> out = new ArrayList<String>();
         out.add("mensaje=" + describe(e));
+        if (diag != null) out.add("diagnostico_tls=" + diag);
         if (e instanceof SQLException) {
             SQLException s = (SQLException) e;
             if (s.getSQLState() != null) out.add("sqlstate=" + s.getSQLState());
@@ -1158,5 +1172,246 @@ public final class ConectorHelper {
         }
         out.add(nul && sb.length() == 0 ? null : sb.toString());
         return out;
+    }
+
+    /** Diagnóstico de TLS con SQL Server: PRELOGIN de TDS (versión del servidor y
+     *  si exige cifrado) y el saludo TLS hecho a mano, dentro de paquetes TDS, con
+     *  cada protocolo: así se ve qué acepta el servidor y qué rechaza este Java. */
+    static final class TdsProbe {
+        static String run(String url, Properties props) throws Exception {
+            String rest = url.substring("jdbc:sqlserver:".length());
+            if (rest.startsWith("//")) rest = rest.substring(2);
+            String hostPart = rest.split(";", 2)[0];
+            String host = hostPart, instance = null;
+            int port = -1;
+            int colon = host.lastIndexOf(':');
+            if (colon > 0) { try { port = Integer.parseInt(host.substring(colon + 1).trim()); host = host.substring(0, colon); } catch (NumberFormatException ignored) { } }
+            int bs = host.indexOf('\\');
+            if (bs >= 0) { instance = host.substring(bs + 1); host = host.substring(0, bs); }
+            for (String kv : rest.split(";")) {
+                int eq = kv.indexOf('=');
+                if (eq < 0) continue;
+                String k = kv.substring(0, eq).trim().toLowerCase(Locale.ROOT), v = kv.substring(eq + 1).trim();
+                if (k.equals("servername") && host.isEmpty()) host = v;
+                if (k.equals("portnumber") || k.equals("port")) try { port = Integer.parseInt(v); } catch (NumberFormatException ignored) { }
+                if (k.equals("instancename")) instance = v;
+            }
+            if (host.isEmpty()) host = "localhost";
+            StringBuilder out = new StringBuilder();
+            out.append("Java ").append(System.getProperty("java.version")).append(" (").append(System.getProperty("java.vendor")).append(")");
+            out.append("\nTLS desactivado en este Java: ").append(java.security.Security.getProperty("jdk.tls.disabledAlgorithms"));
+            if (port < 0 && instance != null) {
+                port = browser(host, instance);
+                out.append("\nInstancia ").append(instance).append(": puerto ").append(port < 0 ? "desconocido (¿SQL Browser apagado?)" : String.valueOf(port));
+            }
+            if (port < 0) port = 1433;
+            out.append("\nServidor ").append(host).append(':').append(port);
+            // PRELOGIN sin TLS: versión y cifrado del servidor.
+            int[] enc = new int[1];
+            String ver;
+            java.net.Socket so = socket(host, port);
+            try { ver = prelogin(so, enc); } finally { so.close(); }
+            String[] encName = {"solo el inicio de sesión (ENCRYPT_OFF)", "sí (ENCRYPT_ON)", "no admite cifrado (ENCRYPT_NOT_SUP)", "obligatorio (ENCRYPT_REQ)"};
+            out.append("\nSQL Server ").append(ver).append(" · cifrado: ").append(enc[0] >= 0 && enc[0] < 4 ? encName[enc[0]] : "?" + enc[0]);
+            if (enc[0] == 2) {
+                out.append("\n→ el servidor no cifra: usa «Cifrado: sin cifrar» (encrypt=false).");
+                return out.toString();
+            }
+            javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+            ctx.init(null, new javax.net.ssl.TrustManager[] { new javax.net.ssl.X509TrustManager() {
+                public void checkClientTrusted(java.security.cert.X509Certificate[] c, String t) { }
+                public void checkServerTrusted(java.security.cert.X509Certificate[] c, String t) { }
+                public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
+            } }, null);
+            List<String> supported = Arrays.asList(ctx.getSupportedSSLParameters().getProtocols());
+            String ok = null;
+            long t0 = System.currentTimeMillis();
+            for (String proto : new String[] {"TLSv1.2", "TLSv1.1", "TLSv1", "SSLv3"}) {
+                if (ok != null) break;
+                if (System.currentTimeMillis() - t0 > 15000) { out.append("\n(se dejó de probar: demasiado tiempo)"); break; }
+                if (!supported.contains(proto)) { out.append("\n").append(proto).append(": este Java no lo tiene"); continue; }
+                for (int all = 0; all < 2; all++) {
+                    String r;
+                    try {
+                        r = handshake(ctx, host, port, proto, all == 1);
+                        if (ok == null) ok = proto;
+                    } catch (Throwable t) {
+                        r = "falla: " + (t instanceof EOFException || t instanceof java.net.SocketException ? "el servidor cortó la conexión (no acepta así) — " : "") + causes(t);
+                    }
+                    out.append("\n").append(proto).append(all == 1 ? " (todos los cifrados)" : "").append(": ").append(r);
+                    if (!r.startsWith("falla")) break;
+                }
+            }
+            boolean legacy = Boolean.getBoolean("conector.tlsAntiguo");
+            if (ok == null && !legacy) out.append("\n→ este Java no logra cifrar con el servidor: marca «Servidor antiguo (TLS 1.0/1.1)».");
+            else if (ok == null) out.append("\n→ ni con TLS antiguo permitido se logra cifrar: el servidor o algo en medio corta el TLS; si el servidor no exige cifrado (ENCRYPT_OFF), un driver como jTDS 1.3.1 con ssl=off no cifra nada.");
+            else out.append("\n→ este Java SÍ cifra con el servidor (").append(ok).append(")")
+                .append(legacy || ok.equals("TLSv1.2") ? "" : " con «Servidor antiguo» marcado")
+                .append(": si el driver sigue fallando, el problema es el driver. Los sqljdbc 1.x–4.x no se llevan con Java 8 actuales: usa mssql-jdbc …jre8.jar (Java 8) o jTDS 1.3.1.");
+            return out.toString();
+        }
+
+        static String causes(Throwable t) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; t != null && i < 4; i++, t = t.getCause() == t ? null : t.getCause()) {
+                if (sb.length() > 0) sb.append(" ← ");
+                sb.append(t.getClass().getSimpleName()).append(": ").append(t.getMessage());
+            }
+            return sb.toString();
+        }
+
+        static java.net.Socket socket(String host, int port) throws IOException {
+            java.net.Socket so = new java.net.Socket();
+            so.connect(new java.net.InetSocketAddress(host, port), 8000);
+            so.setSoTimeout(5000);
+            return so;
+        }
+
+        static int browser(String host, String instance) {
+            try {
+                java.net.DatagramSocket ds = new java.net.DatagramSocket();
+                try {
+                    ds.setSoTimeout(3000);
+                    byte[] name = instance.getBytes(StandardCharsets.US_ASCII);
+                    byte[] q = new byte[name.length + 1];
+                    q[0] = 4;
+                    System.arraycopy(name, 0, q, 1, name.length);
+                    ds.send(new java.net.DatagramPacket(q, q.length, java.net.InetAddress.getByName(host), 1434));
+                    byte[] buf = new byte[4096];
+                    java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                    ds.receive(p);
+                    String r = new String(buf, 0, p.getLength(), StandardCharsets.ISO_8859_1);
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("tcp;(\\d+)").matcher(r);
+                    return m.find() ? Integer.parseInt(m.group(1)) : -1;
+                } finally { ds.close(); }
+            } catch (IOException e) {
+                return -1;
+            }
+        }
+
+        static void writePacket(OutputStream o, int type, byte[] data, int off, int len) throws IOException {
+            byte[] h = {(byte) type, 1, (byte) ((len + 8) >> 8), (byte) (len + 8), 0, 0, 1, 0};
+            o.write(h);
+            o.write(data, off, len);
+            o.flush();
+        }
+
+        /** Carga de un mensaje TDS (junta paquetes hasta el último). */
+        static byte[] readMessage(InputStream in) throws IOException {
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            DataInputStream d = new DataInputStream(in);
+            while (true) {
+                byte[] h = new byte[8];
+                d.readFully(h);
+                int len = ((h[2] & 0xff) << 8 | (h[3] & 0xff)) - 8;
+                if (len < 0) throw new IOException("paquete TDS inválido");
+                byte[] p = new byte[len];
+                d.readFully(p);
+                b.write(p);
+                if ((h[1] & 1) != 0) return b.toByteArray();
+            }
+        }
+
+        static String prelogin(java.net.Socket so, int[] enc) throws IOException {
+            // VERSION, ENCRYPTION (ON), INSTOPT, THREADID, fin.
+            byte[] p = new byte[21 + 6 + 1 + 1 + 4];
+            int[][] tok = {{0, 21, 6}, {1, 27, 1}, {2, 28, 1}, {3, 29, 4}};
+            int i = 0;
+            for (int[] t : tok) { p[i++] = (byte) t[0]; p[i++] = (byte) (t[1] >> 8); p[i++] = (byte) t[1]; p[i++] = (byte) (t[2] >> 8); p[i++] = (byte) t[2]; }
+            p[i] = (byte) 0xff;
+            p[21] = 9;          // versión del cliente 9.0
+            p[27] = 1;          // ENCRYPT_ON
+            writePacket(so.getOutputStream(), 0x12, p, 0, p.length);
+            byte[] r = readMessage(so.getInputStream());
+            String ver = "?";
+            enc[0] = -1;
+            for (int j = 0; j + 4 < r.length && (r[j] & 0xff) != 0xff; j += 5) {
+                int type = r[j] & 0xff, off = (r[j + 1] & 0xff) << 8 | (r[j + 2] & 0xff), len = (r[j + 3] & 0xff) << 8 | (r[j + 4] & 0xff);
+                if (off + len > r.length) break;
+                if (type == 0 && len >= 4) {
+                    int major = r[off] & 0xff, minor = r[off + 1] & 0xff, build = (r[off + 2] & 0xff) << 8 | (r[off + 3] & 0xff);
+                    String name = major == 8 ? "2000" : major == 9 ? "2005" : major == 10 ? (minor >= 50 ? "2008 R2" : "2008") : major == 11 ? "2012" : major == 12 ? "2014" : major == 13 ? "2016" : major == 14 ? "2017" : major == 15 ? "2019" : major == 16 ? "2022" : "";
+                    ver = (name.isEmpty() ? "" : name + " ") + "(" + major + "." + minor + "." + build + ")";
+                }
+                if (type == 1 && len >= 1) enc[0] = r[off] & 0xff;
+            }
+            return ver;
+        }
+
+        /** Saludo TLS dentro de paquetes PRELOGIN de TDS (como hace el driver). */
+        static String handshake(javax.net.ssl.SSLContext ctx, String host, int port, String proto, boolean allCiphers) throws Exception {
+            java.net.Socket so = socket(host, port);
+            try {
+                int[] enc = new int[1];
+                prelogin(so, enc);
+                javax.net.ssl.SSLEngine e = ctx.createSSLEngine(host, port);
+                e.setUseClientMode(true);
+                e.setEnabledProtocols(new String[] {proto});
+                if (allCiphers) e.setEnabledCipherSuites(e.getSupportedCipherSuites());
+                java.nio.ByteBuffer empty = java.nio.ByteBuffer.allocate(0);
+                java.nio.ByteBuffer net = java.nio.ByteBuffer.allocate(e.getSession().getPacketBufferSize());
+                java.nio.ByteBuffer in = java.nio.ByteBuffer.allocate(e.getSession().getPacketBufferSize() * 4);
+                java.nio.ByteBuffer app = java.nio.ByteBuffer.allocate(e.getSession().getApplicationBufferSize() * 2);
+                in.flip();
+                ByteArrayOutputStream pending = new ByteArrayOutputStream();
+                OutputStream o = so.getOutputStream();
+                InputStream is = so.getInputStream();
+                e.beginHandshake();
+                for (int steps = 0; steps < 200; steps++) {
+                    javax.net.ssl.SSLEngineResult.HandshakeStatus hs = e.getHandshakeStatus();
+                    switch (hs) {
+                        case NEED_WRAP: {
+                            net.clear();
+                            e.wrap(empty, net);
+                            net.flip();
+                            pending.write(net.array(), 0, net.limit());
+                            break;
+                        }
+                        case NEED_UNWRAP: {
+                            if (pending.size() > 0) {
+                                byte[] b = pending.toByteArray();
+                                pending.reset();
+                                writePacket(o, 0x12, b, 0, b.length);
+                            }
+                            javax.net.ssl.SSLEngineResult r = e.unwrap(in, app);
+                            if (r.getStatus() == javax.net.ssl.SSLEngineResult.Status.BUFFER_UNDERFLOW || (r.bytesConsumed() == 0 && r.getHandshakeStatus() == javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_UNWRAP && !in.hasRemaining())) {
+                                byte[] m = readMessage(is);
+                                in.compact();
+                                if (in.remaining() < m.length) {
+                                    java.nio.ByteBuffer bigger = java.nio.ByteBuffer.allocate(in.position() + m.length * 2);
+                                    in.flip();
+                                    bigger.put(in);
+                                    in = bigger;
+                                }
+                                in.put(m);
+                                in.flip();
+                            }
+                            app.clear();
+                            break;
+                        }
+                        case NEED_TASK: {
+                            Runnable t;
+                            while ((t = e.getDelegatedTask()) != null) t.run();
+                            break;
+                        }
+                        default: {
+                            javax.net.ssl.SSLSession s = e.getSession();
+                            if (e.isOutboundDone() || "NONE".equals(s.getProtocol()) || s.getCipherSuite().contains("NULL_WITH_NULL")) throw new IOException("el saludo se cerró sin acuerdo");
+                            String cert = "";
+                            try {
+                                java.security.cert.X509Certificate c = (java.security.cert.X509Certificate) s.getPeerCertificates()[0];
+                                cert = " · certificado " + c.getSigAlgName() + ", clave " + c.getPublicKey().getAlgorithm()
+                                    + (c.getPublicKey() instanceof java.security.interfaces.RSAKey ? " " + ((java.security.interfaces.RSAKey) c.getPublicKey()).getModulus().bitLength() + " bits" : "")
+                                    + ", " + c.getSubjectX500Principal().getName();
+                            } catch (Throwable ignored) { }
+                            return "OK " + s.getProtocol() + " " + s.getCipherSuite() + cert;
+                        }
+                    }
+                }
+                throw new IOException("el saludo no terminó");
+            } finally {
+                so.close();
+            }
+        }
     }
 }

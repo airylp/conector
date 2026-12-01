@@ -57,6 +57,7 @@ impl ErrInfo {
                 "mensaje" => {}
                 "causas" => detail.push_str(&format!("{}\n{v}\n", t!("Causas:"))),
                 "siguientes" => detail.push_str(&format!("{}\n{v}\n", t!("Errores encadenados:"))),
+                "diagnostico_tls" => detail.push_str(&format!("{}\n{v}\n", t!("Diagnóstico de TLS (hecho por conector):"))),
                 k => detail.push_str(&format!("{k}: {v}\n")),
             }
         }
@@ -1182,7 +1183,9 @@ impl App {
             }
         };
         // Margen sobre el timeout del driver: la primera vez Java arranca.
-        let limit = Duration::from_secs(f.conn.timeout.max(1) as u64 + if self.java.is_some() { 5 } else { 20 });
+        // SQL Server: si falla el cifrado, Java hace además su diagnóstico de TLS (hasta ~20 s).
+        let diag = if f.conn.url.trim_start().to_lowercase().starts_with("jdbc:sqlserver:") { 25 } else { 0 };
+        let limit = Duration::from_secs(f.conn.timeout.max(1) as u64 + diag + if self.java.is_some() { 5 } else { 20 });
         let id = self.send("probar", &fields, Pending::Test);
         self.test = TestState::Running { id, since: Instant::now(), limit };
     }
