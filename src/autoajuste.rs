@@ -195,6 +195,54 @@ pub fn mssql_swap(used: &[std::path::PathBuf], candidates: &[std::path::PathBuf]
     Some((bad.clone(), best.2.clone()))
 }
 
+/// Jar de SQL Server viejo en la conexión y otro mejor en las mismas carpetas
+/// (o en `<catálogo>/drivers`): el cambio para «Jar del driver».
+pub fn jar_change(conn: &crate::store::Conn, catalog: &std::path::Path, java: Option<u32>) -> Option<Change> {
+    use std::path::{Path, PathBuf};
+    let used = conn.jar_paths(catalog);
+    let mut dirs: Vec<PathBuf> = used.iter().filter_map(|p| p.parent().map(Into::into)).collect();
+    dirs.push(catalog.join("drivers"));
+    dirs.sort();
+    dirs.dedup();
+    let candidates: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")))
+        .collect();
+    let (old, new) = mssql_swap(&used, &candidates, java)?;
+    let rel = |p: &Path| p.strip_prefix(catalog).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string());
+    // Jar sueltos: se cambia el viejo por el nuevo; con carpetas (o vacío) solo queda el nuevo,
+    // para que el viejo no se cargue.
+    let lines: Vec<&str> = conn.jars.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let all_files = !lines.is_empty() && lines.iter().all(|l| crate::store::resolve(catalog, l).is_file());
+    let text = if all_files {
+        lines.iter().map(|l| if crate::store::resolve(catalog, l) == old { rel(&new) } else { (*l).to_owned() }).collect::<Vec<_>>().join("\n")
+    } else {
+        rel(&new)
+    };
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Some(Change::Jars(text, name(&old), name(&new)))
+}
+
+/// Aplica un cambio a una conexión guardada (línea de órdenes). `Java` lo
+/// aplica quien llama.
+pub fn apply(c: &mut crate::store::Conn, ch: &Change) {
+    match ch {
+        Change::Param(k, v) => {
+            let mut props: String = c.props.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            crate::app::set_conn_param(&mut c.url, &mut props, k, *v);
+            c.props = props.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).filter(|(k, _)| !k.is_empty()).collect();
+        }
+        Change::Legacy => c.legacy_tls = true,
+        Change::ClearDriver => c.driver.clear(),
+        Change::Jars(text, _, _) => {
+            c.jars = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            c.driver.clear();
+        }
+        Change::Java(..) => {}
+    }
+}
+
 /// Número tras `pre` en `s`.
 fn regex_num(s: &str, pre: &str) -> Option<u32> {
     let i = s.find(pre)? + pre.len();

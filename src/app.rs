@@ -33,7 +33,7 @@ pub const TEMPLATES: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Plantilla que corresponde a una URL.
-fn template_for(url: &str) -> Option<&'static str> {
+pub(crate) fn template_for(url: &str) -> Option<&'static str> {
     TEMPLATES.iter().find(|t| url.trim().starts_with(t.3)).map(|t| t.0)
 }
 
@@ -545,7 +545,7 @@ pub(crate) fn conn_param(url: &str, props: &str, key: &str) -> Option<String> {
 
 /// Fija o quita un parámetro: donde ya esté (URL o propiedades); si no está,
 /// en las propiedades (la URL no se toca).
-fn set_conn_param(url: &mut String, props: &mut String, key: &str, val: Option<&str>) {
+pub(crate) fn set_conn_param(url: &mut String, props: &mut String, key: &str, val: Option<&str>) {
     if let Some((sep, r)) = url_param_span(url, key) {
         match val {
             Some(v) => url.replace_range(r, v),
@@ -1210,33 +1210,8 @@ impl App {
         crate::autoajuste::diagnose(&state, &err, tried, java_for)
     }
 
-    /// Jar de SQL Server viejo en la conexión y otro mejor en las mismas carpetas
-    /// (o en `<catálogo>/drivers`): el cambio para «Jar del driver».
     fn mssql_swap(&self, f: &Form) -> Option<crate::autoajuste::Change> {
-        let conn = f.built();
-        let used = conn.jar_paths(&self.catalog.dir);
-        let mut dirs: Vec<std::path::PathBuf> = used.iter().filter_map(|p| p.parent().map(Into::into)).collect();
-        dirs.push(self.catalog.dir.join("drivers"));
-        dirs.sort();
-        dirs.dedup();
-        let candidates: Vec<std::path::PathBuf> = dirs
-            .iter()
-            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")))
-            .collect();
-        let (old, new) = crate::autoajuste::mssql_swap(&used, &candidates, self.java_major())?;
-        let rel = |p: &std::path::Path| p.strip_prefix(&self.catalog.dir).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string());
-        // Jar sueltos: se cambia el viejo por el nuevo; con carpetas (o vacío) solo queda el nuevo,
-        // para que el viejo no se cargue.
-        let lines: Vec<&str> = f.jars.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let all_files = !lines.is_empty() && lines.iter().all(|l| store::resolve(&self.catalog.dir, l).is_file());
-        let text = if all_files {
-            lines.iter().map(|l| if store::resolve(&self.catalog.dir, l) == old { rel(&new) } else { (*l).to_owned() }).collect::<Vec<_>>().join("\n")
-        } else {
-            rel(&new)
-        };
-        let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Some(crate::autoajuste::Change::Jars(text, name(&old), name(&new)))
+        crate::autoajuste::jar_change(&f.built(), &self.catalog.dir, self.java_major())
     }
 
     fn auto_fix(&mut self, e: &ErrInfo) -> bool {
@@ -2521,9 +2496,7 @@ impl App {
                 return Some(m);
             }
         }
-        let exe = bridge::java_path(&self.settings.java);
-        let home = exe.parent()?.parent()?;
-        crate::javas::describe(home, "").major()
+        bridge::java_major(&self.settings.java)
     }
 
     fn download_driver(&mut self, ctx: &Context, template: &str) {

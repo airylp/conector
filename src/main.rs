@@ -41,7 +41,11 @@ const HELP: &str = "conector: prueba conexiones JDBC.
 Uso:
   conector                   abre la interfaz
   conector --listar          conexiones del catálogo (id, nombre, URL)
-  conector --probar ID       prueba una conexión (sale con 0 si conecta)
+  conector --probar ID [--ajustar [--guardar]]
+                             prueba una conexión (sale con 0 si conecta); con
+                             --ajustar corrige sola lo que sepa (TLS, certificado,
+                             driver…) y reintenta, como la interfaz; --guardar
+                             guarda esos cambios si así conecta
   conector --catalogo        ruta del catálogo
   conector --frase           crea o desbloquea la frase común del catálogo en este
                              equipo (la lee de CONECTOR_FRASE o de la entrada)
@@ -97,7 +101,7 @@ fn main() -> ExitCode {
             }
         },
         Some("--probar") => match args.get(1) {
-            Some(id) => cli_test(id),
+            Some(id) => cli_test(id, args.iter().any(|a| a == "--ajustar"), args.iter().any(|a| a == "--guardar")),
             None => {
                 eprintln!("{HELP}");
                 ExitCode::from(2)
@@ -288,8 +292,10 @@ fn serve(addr: Option<String>) -> ExitCode {
 }
 
 /// Prueba desde la línea de órdenes: útil para scripts y otros programas.
-fn cli_test(id: &str) -> ExitCode {
-    let s = store::Settings::load();
+/// `--ajustar`: como «Probar conexión» de la interfaz, aplica los arreglos de
+/// `autoajuste` y reintenta (máx. 5); `--guardar`: si así conecta, los guarda.
+fn cli_test(id: &str, fix: bool, keep: bool) -> ExitCode {
+    let mut s = store::Settings::load();
     let cat = store::Catalog { dir: s.catalog_dir() };
     let entries = cat.load();
     let Some(e) = entries.iter().find(|e| e.conn.id == id).or_else(|| entries.iter().find(|e| e.conn.name.eq_ignore_ascii_case(id))) else {
@@ -298,50 +304,88 @@ fn cli_test(id: &str) -> ExitCode {
     };
     let secrets = store::Secrets::load();
     let pass = std::env::var("CONECTOR_CLAVE").ok().or_else(|| secrets.password_for(&e.conn, &cat.dir)).unwrap_or_default();
-    let fields = match bridge::conn_fields(&e.conn, &pass, &cat.dir) {
-        Ok(f) => f,
-        Err(err) => {
-            println!("ERROR\t{}\nmensaje\t{err}", e.conn.name);
-            return ExitCode::FAILURE;
+    let mut conn = e.conn.clone();
+    let mut tried: Vec<&'static str> = Vec::new();
+    let mut applied: Vec<String> = Vec::new();
+    let mut java_changed = false;
+    let new_bridge = |s: &store::Settings| bridge::Bridge::new(bridge::Config { java: s.java.clone(), jvm_opts: s.jvm.clone() }, std::sync::Arc::new(|| {}));
+    let mut b = new_bridge(&s);
+    loop {
+        let (ok, pairs) = cli_attempt(&mut b, &conn, &pass, &cat.dir);
+        let next = if ok || !fix || tried.len() >= 5 { None } else { cli_fix(&s, &cat.dir, &conn, &pairs, &tried) };
+        let Some(f) = next else {
+            tunnel::close_all();
+            println!("{}\t{}", if ok { "OK" } else { "ERROR" }, conn.name);
+            for a in &applied {
+                println!("ajuste\t{a}");
+            }
+            for (k, v) in &pairs {
+                println!("{k}\t{}", v.replace('\n', " | "));
+            }
+            if ok && keep && !applied.is_empty() {
+                match cat.save(&conn, Some(e.mtime)) {
+                    Ok(_) => println!("guardada\tsí"),
+                    Err(err) => println!("guardada\tno: {err:?}"),
+                }
+                if java_changed {
+                    let _ = s.save();
+                }
+            }
+            return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        };
+        tried.push(f.key);
+        for c in &f.changes {
+            if let autoajuste::Change::Java(home, _) = c {
+                s.java = home.clone();
+                java_changed = true;
+                b = new_bridge(&s);
+            }
+            autoajuste::apply(&mut conn, c);
         }
+        eprintln!("ajuste: {}", f.text());
+        applied.push(f.text());
+    }
+}
+
+/// Arreglo de `autoajuste` para el error de un intento.
+fn cli_fix(s: &store::Settings, catalog: &std::path::Path, conn: &store::Conn, pairs: &[(String, String)], tried: &[&'static str]) -> Option<autoajuste::Fix> {
+    let err: String = pairs.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+    let props: String = conn.props.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    let template = app::template_for(&conn.url);
+    let java = bridge::java_major(&s.java);
+    let swap = if template == Some("SQL Server") { autoajuste::jar_change(conn, catalog, java) } else { None };
+    let state = autoajuste::State { template, url: &conn.url, props: &props, legacy: conn.legacy_tls, driver: &conn.driver, swap };
+    let current = bridge::java_path(&s.java);
+    let java_for = |n: u32| {
+        let mut all = javas::find();
+        all.retain(|j| j.major().is_some_and(|m| m >= n) && bridge::java_path(&j.home.to_string_lossy()) != current);
+        all.sort_by_key(|j| j.major());
+        all.first().map(|j| (j.home.to_string_lossy().into_owned(), j.label()))
+    };
+    autoajuste::diagnose(&state, &err, tried, java_for)
+}
+
+/// Un intento de `probar`: (conectó, pares de la respuesta).
+fn cli_attempt(b: &mut bridge::Bridge, conn: &store::Conn, pass: &str, catalog: &std::path::Path) -> (bool, Vec<(String, String)>) {
+    let fields = match bridge::conn_fields(conn, pass, catalog) {
+        Ok(f) => f,
+        Err(err) => return (false, vec![("mensaje".into(), err)]),
     };
     let refs: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let mut b = bridge::Bridge::new(bridge::Config { java: s.java.clone(), jvm_opts: s.jvm.clone() }, std::sync::Arc::new(|| {}));
     let req = b.send("probar", &refs);
-    let limit = std::time::Duration::from_secs(e.conn.timeout as u64 + 30);
+    // SQL Server: si falla el cifrado, Java hace además su diagnóstico de TLS.
+    let limit = std::time::Duration::from_secs(conn.timeout as u64 + 55);
     let start = std::time::Instant::now();
     loop {
         let left = limit.saturating_sub(start.elapsed());
         match b.rx.recv_timeout(left) {
             Ok(bridge::Event::Msg(m)) if m.id == req => {
-                tunnel::close_all();
-                if &*m.kind == "ok" {
-                    println!("OK\t{}", e.conn.name);
-                    for (k, v) in m.pairs() {
-                        println!("{k}\t{v}");
-                    }
-                    return ExitCode::SUCCESS;
-                }
-                println!("ERROR\t{}", e.conn.name);
-                for (k, v) in m.pairs() {
-                    println!("{k}\t{}", v.replace('\n', " | "));
-                }
-                return ExitCode::FAILURE;
+                return (&*m.kind == "ok", m.pairs().map(|(k, v)| (k.to_owned(), v.to_owned())).collect());
             }
-            Ok(bridge::Event::Failed(_, err)) => {
-                tunnel::close_all();
-                println!("ERROR\t{}\nmensaje\t{err}", e.conn.name);
-                return ExitCode::FAILURE;
-            }
-            Ok(bridge::Event::Exited(log)) => {
-                println!("ERROR\t{}\nmensaje\tJava se cerró\n{log}", e.conn.name);
-                return ExitCode::FAILURE;
-            }
+            Ok(bridge::Event::Failed(id, err)) if id == req => return (false, vec![("mensaje".into(), err)]),
+            Ok(bridge::Event::Exited(log)) => return (false, vec![("mensaje".into(), format!("Java se cerró\n{log}"))]),
             Ok(_) => {}
-            Err(_) => {
-                println!("ERROR\t{}\nmensaje\tsin respuesta tras {} s", e.conn.name, limit.as_secs());
-                return ExitCode::FAILURE;
-            }
+            Err(_) => return (false, vec![("mensaje".into(), format!("sin respuesta tras {} s", limit.as_secs()))]),
         }
     }
 }

@@ -336,6 +336,14 @@ pub fn conn_fields(c: &crate::store::Conn, password: &str, catalog: &Path) -> Re
     Ok(f)
 }
 
+/// Versión principal (8, 11, 21…) del Java que usaría conector con este ajuste.
+pub fn java_major(setting: &str) -> Option<u32> {
+    let exe = java_path(setting);
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let home = exe.parent()?.parent()?;
+    crate::javas::describe(home, "").major()
+}
+
 /// Ejecutable de Java: ajuste → Java portátil descargado → `JAVA_HOME` → PATH.
 pub fn java_path(setting: &str) -> PathBuf {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
