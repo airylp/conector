@@ -2704,8 +2704,14 @@ impl App {
         let mut clicked = None;
         let mut details = false;
         let new_unsaved = self.form.as_ref().filter(|f| f.mtime.is_none()).map(|f| f.conn.name.clone());
+        // Fondo claro y homogéneo para la lista (como el panel de archivos de buscador).
+        let pal = Paleta::de(ui);
+        let list_bg = ui.available_rect_before_wrap();
+        ui.painter().rect(list_bg, 6.0, pal.tarjeta, Stroke::new(1.0, pal.borde), StrokeKind::Inside);
         ScrollArea::both().id_salt("lista_conexiones").auto_shrink(false).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+            ui.add_space(4.0);
+            let list_left = ui.max_rect().left();
             if let Some(n) = &new_unsaved {
                 // Sin guardar: un clic vuelve a abrir sus datos (la ventana se pudo cerrar).
                 let r = crate::estilo::fila_lista(ui, true, RichText::new(format!("● {n}")).italics()).on_hover_text(t!("Sin guardar: clic para seguir editando"));
@@ -2741,9 +2747,22 @@ impl App {
                 let sel = self.selected.as_deref() == Some(c.id.as_str()) && new_unsaved.is_none();
                 let dirty = sel && self.form.as_ref().is_some_and(|f| f.dirty());
                 let lock = if c.secret.is_empty() { "" } else { " 🔑" };
-                let indent = if c.group.is_empty() { "" } else { "    " };
-                let label = if dirty { format!("{indent}● {}{lock}", c.name) } else { format!("{indent}🗄 {}{lock}", c.name) };
-                let r = crate::estilo::fila_lista(ui, sel, label).on_hover_text(&c.url);
+                let label = if dirty { format!("● {}{lock}", c.name) } else { format!("🗄 {}{lock}", c.name) };
+                // En un grupo: la fila entera (y su resaltado) sangrada, con una raya a la izquierda.
+                let r = if c.group.is_empty() {
+                    crate::estilo::fila_lista(ui, sel, label)
+                } else {
+                    let r = ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        crate::estilo::fila_lista(ui, sel, label)
+                    }).inner;
+                    let gap = ui.spacing().item_spacing.y;
+                    // Bajo la flecha del grupo (que empieza en el borde izquierdo de la lista).
+                    let x = list_left + 5.0;
+                    ui.painter().vline(x, (r.rect.top() - gap / 2.0)..=(r.rect.bottom() + gap / 2.0), Stroke::new(2.0, pal.borde_fuerte));
+                    r
+                };
+                let r = r.on_hover_text(&c.url);
                 // Clic: elegir y conectar (el explorador muestra sus tablas). Doble clic: ver sus datos.
                 if r.clicked() {
                     clicked = Some(c.id.clone());
