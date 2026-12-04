@@ -5092,7 +5092,15 @@ fn results_table(ui: &mut Ui, c: &mut ResultTab, running: bool) -> Option<String
                         // Celda en edición: cuadro de texto (Enter o clic fuera guarda; Escape cancela).
                         if let Some(e) = c.edit.as_mut().filter(|e| e.editing.as_ref().is_some_and(|(r, cc, ..)| (*r, *cc) == (i, j))) {
                             let (_, _, text, focused) = e.editing.as_mut().unwrap();
-                            let resp = boxed(ui, *w, row_h, TextEdit::singleline(text).font(TextStyle::Monospace).desired_width(*w - 10.0).margin(vec2(2.0, 0.0)));
+                            // Exactamente del alto de la fila: si la caja crece, la tabla (filas de
+                            // alto fijo) se descoloca y todo «sube».
+                            let (cell_rect, _) = ui.allocate_exact_size(vec2(*w, row_h), Sense::hover());
+                            let resp = ui
+                                .scope_builder(UiBuilder::new().max_rect(cell_rect.shrink2(vec2(2.0, 0.0))), |ui| {
+                                    ui.spacing_mut().interact_size.y = row_h;
+                                    ui.put(cell_rect.shrink2(vec2(2.0, 0.0)), TextEdit::singleline(text).font(TextStyle::Monospace).desired_width(*w - 6.0).margin(vec2(2.0, 0.0)).min_size(vec2(0.0, row_h)))
+                                })
+                                .inner;
                             if !*focused {
                                 // Al empezar: todo el valor elegido (escribir lo reemplaza, Supr lo borra).
                                 resp.request_focus();
@@ -5281,16 +5289,6 @@ fn cell_box(ui: &mut Ui, w: f32, h: f32, widget: impl Widget) -> Response {
         ui.add(widget)
     });
     ui.interact(inner.response.rect, inner.response.id.with("celda"), Sense::click())
-}
-
-/// Un widget en una caja de ancho fijo, alineado a la izquierda.
-fn boxed(ui: &mut Ui, w: f32, h: f32, widget: impl Widget) -> Response {
-    ui.allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, h));
-        ui.add_space(4.0);
-        ui.add(widget)
-    })
-    .inner
 }
 
 impl eframe::App for App {
