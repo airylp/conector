@@ -203,6 +203,8 @@ struct ResultTab {
     cols: Vec<(String, String)>,
     rows: Vec<Box<[Option<Box<str>>]>>,
     widths: Vec<f32>,
+    /// El usuario cambió algún ancho (arrastrando el borde de la cabecera): no recalcularlos.
+    widths_manual: bool,
     info: String,
     /// Pestaña de texto (DDL) en vez de tabla.
     text: Option<String>,
@@ -782,6 +784,8 @@ pub struct App {
     /// Certificado del servicio (ruta, huella) si va con TLS.
     server_cert: Option<(String, String)>,
     debug_frames: u32,
+    /// Pruebas: CONECTOR_PEGAR ya se pegó.
+    debug_pasted: bool,
     export_dialog: Option<ExportDialog>,
     export_job: Option<ExportJob>,
     import_dialog: Option<ImportDialog>,
@@ -874,6 +878,7 @@ impl App {
             server_err: None,
             server_cert: None,
             debug_frames: 0,
+            debug_pasted: false,
             export_dialog: None,
             export_job: None,
             import_dialog: None,
@@ -1785,7 +1790,9 @@ impl App {
                     e.applying = None;
                     e.error = None;
                     self.status = tf!("Guardadas {n} filas en {tabla}.", n = n, tabla = e.sql_table);
-                    t.widths.clear(); // los valores nuevos pueden ser más largos
+                    if !t.widths_manual {
+                        t.widths.clear(); // los valores nuevos pueden ser más largos
+                    }
                     self.show_preview = false;
                 }
             }
@@ -4677,6 +4684,12 @@ impl App {
             let idle = self.console.running.is_none();
             if let Some(t) = self.console.tab().filter(|t| idle && t.sel.is_empty() && j < t.cols.len()) {
                 t.sel.click(false, j, Modifiers::NONE);
+                // Como el clic en la cabecera: el editor SQL suelta el foco.
+                ctx.memory_mut(|m| {
+                    if let Some(f) = m.focused() {
+                        m.surrender_focus(f);
+                    }
+                });
             }
         }
         if let Some((r, c)) = std::env::var("CONECTOR_CELDA").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?)))) {
@@ -4704,7 +4717,15 @@ impl App {
             || self.console.queued
             || self.pending.values().any(|p| matches!(p, Pending::Meta(_) | Pending::Editable(_)))
             // Ventanas abiertas por la prueba: esperar a que terminen de aparecer.
-            || capture_wait_tick();
+            || capture_wait_tick()
+            || (std::env::var_os("CONECTOR_PEGAR").is_some() && !self.debug_pasted);
+        // CONECTOR_ESPERA=ms: no capturar antes (pruebas con ratón y teclado simulados).
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        if std::env::var("CONECTOR_ESPERA").ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|ms| start.elapsed() < Duration::from_millis(ms)) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         // CONECTOR_KIT: la matriz tarda; esperar a que termine (sin límite de fotogramas).
         if self.kit.open && self.kit.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -4944,17 +4965,14 @@ fn tsv(cols: &[(String, String)], rows: &[Box<[Option<Box<str>>]>]) -> String {
 fn results_table(ui: &mut Ui, c: &mut ResultTab, running: bool) -> Option<String> {
     let font = TextStyle::Monospace.resolve(ui.style());
     let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-    if c.widths.len() != c.cols.len() || (running && c.rows.len() <= 200) {
-        // Ancho por columna según la cabecera y las primeras 200 filas.
-        c.widths = c
-            .cols
-            .iter()
-            .enumerate()
-            .map(|(i, (n, _))| {
-                let longest = c.rows.iter().take(200).map(|r| r.get(i).and_then(|v| v.as_deref()).map_or(4, |v| v.chars().count().min(60))).max().unwrap_or(0);
-                ((longest.max(n.chars().count()) as f32) * char_w + 16.0).clamp(48.0, 420.0)
-            })
-            .collect();
+    // Ancho de una columna según la cabecera y las primeras 200 filas (`max` caracteres como mucho).
+    let auto_w = |c: &ResultTab, i: usize, max: usize, limit: f32| {
+        let n = c.cols[i].0.chars().count();
+        let longest = c.rows.iter().take(200).map(|r| r.get(i).and_then(|v| v.as_deref()).map_or(4, |v| v.chars().count().min(max))).max().unwrap_or(0);
+        ((longest.max(n) as f32) * char_w + 16.0).clamp(48.0, limit)
+    };
+    if c.widths.len() != c.cols.len() || (running && c.rows.len() <= 200 && !c.widths_manual) {
+        c.widths = (0..c.cols.len()).map(|i| auto_w(c, i, 60, 420.0)).collect();
     }
     let row_h = ui.text_style_height(&TextStyle::Monospace) + 4.0;
     let total_w: f32 = c.widths.iter().sum::<f32>() + 48.0;
@@ -4999,6 +5017,7 @@ fn results_table(ui: &mut Ui, c: &mut ResultTab, running: bool) -> Option<String
             }
             menu(&corner.on_hover_text(t!("Seleccionar todo (Ctrl+C copia la selección)")), &mut copy_menu);
             let mut shapes = Vec::new();
+            let mut resize: Option<(usize, f32)> = None;
             for (j, ((n, t), w)) in c.cols.iter().zip(&c.widths).enumerate() {
                 let selected = c.sel.col(j) || c.sel.all;
                 let head = match &c.edit {
@@ -5022,10 +5041,28 @@ fn results_table(ui: &mut Ui, c: &mut ResultTab, running: bool) -> Option<String
                 }
                 let r = if t.is_empty() { r } else { r.on_hover_text(t) };
                 menu(&r, &mut copy_menu);
+                // Borde derecho de la cabecera: arrastrar cambia el ancho; doble clic lo ajusta al contenido.
+                let grip = Rect::from_min_max(pos2(rect.right() - 4.0, rect.top()), pos2(rect.right() + 3.0, rect.bottom()));
+                let g = ui.interact(grip, ui.scope_id().with(("ancho_col", j)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
+                if g.hovered() || g.dragged() {
+                    shapes.push(Shape::vline(rect.right() - 0.5, rect.y_range(), Stroke::new(2.0, accent)));
+                }
+                if g.double_clicked() {
+                    resize = Some((j, f32::NAN));
+                } else if g.dragged() {
+                    resize = Some((j, (*w + g.drag_delta().x).clamp(32.0, 2000.0)));
+                }
+                g.on_hover_text(t!("Arrastrar: cambiar el ancho · Doble clic: ajustar al contenido"));
             }
             // Fondo de la cabecera (como `thead bg-zinc-50`), debajo de la selección.
             shapes.insert(0, Shape::rect_filled(ui.min_rect(), 0.0, head_bg));
             ui.painter().set(bg, Shape::Vec(shapes));
+            if let Some((j, w)) = resize {
+                // NAN = doble clic: al contenido (hasta 200 caracteres).
+                let w = if w.is_nan() { auto_w(c, j, 200, 1600.0) } else { w };
+                c.widths[j] = w;
+                c.widths_manual = true;
+            }
         });
         ui.separator();
         ScrollArea::vertical().id_salt("res_v").auto_shrink(false).show_rows(ui, row_h, c.rows.len(), |ui, range| {
@@ -5057,7 +5094,13 @@ fn results_table(ui: &mut Ui, c: &mut ResultTab, running: bool) -> Option<String
                             let (_, _, text, focused) = e.editing.as_mut().unwrap();
                             let resp = boxed(ui, *w, row_h, TextEdit::singleline(text).font(TextStyle::Monospace).desired_width(*w - 10.0).margin(vec2(2.0, 0.0)));
                             if !*focused {
+                                // Al empezar: todo el valor elegido (escribir lo reemplaza, Supr lo borra).
                                 resp.request_focus();
+                                if let Some(mut st) = TextEdit::load_state(ui.ctx(), resp.id) {
+                                    let n = text.chars().count();
+                                    st.cursor.set_char_range(Some(text::CCursorRange::two(text::CCursor::new(0), text::CCursor::new(n))));
+                                    st.store(ui.ctx(), resp.id);
+                                }
                                 *focused = true;
                             } else if resp.lost_focus() || !resp.has_focus() {
                                 if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -5185,6 +5228,41 @@ fn results_table(ui: &mut Ui, c: &mut ResultTab, running: bool) -> Option<String
         // errores, vista previa…): ese Ctrl+C es suyo y no debe pisarlo la tabla.
         let label_sel = ui.ctx().plugin::<eframe::egui::text_selection::LabelSelectionState>().lock().has_selection();
         let ctrl_c = ui.input(|i| i.events.iter().any(|e| matches!(e, eframe::egui::Event::Copy))) && ui.memory(|m| m.focused().is_none()) && !label_sel;
+        // Ctrl+V con columnas elegidas: ese valor en todas sus celdas editables (cambios pendientes).
+        let pasted = ui.input(|i| i.events.iter().find_map(|e| if let eframe::egui::Event::Paste(t) = e { Some(t.clone()) } else { None }));
+        if let Some(p) = pasted.filter(|_| !c.sel.cols.is_empty() && c.sel.rows.is_empty() && !c.sel.all && ui.memory(|m| m.focused().is_none())) {
+            // Lo copiado de una celda (u hoja de cálculo) suele traer un salto al final.
+            let value = p.trim_end_matches(['\r', '\n']).to_owned();
+            match &mut c.edit {
+                None => copied = Some(t!("Para pegar en una columna, el resultado debe poder editarse (una tabla con clave).").to_owned()),
+                Some(e) => {
+                    e.commit_editing(&c.rows);
+                    let (mut n, mut skipped) = (0, Vec::new());
+                    for &j in &c.sel.cols {
+                        if e.base.get(j).is_none_or(|b| b.is_none()) || e.key.contains(&j) {
+                            skipped.push(c.cols[j].0.clone());
+                            continue;
+                        }
+                        for (i, row) in c.rows.iter().enumerate() {
+                            if !e.can_edit(row, j) {
+                                continue;
+                            }
+                            if row.get(j).and_then(|v| v.as_deref()) == Some(value.as_str()) {
+                                e.changes.remove(&(i, j));
+                            } else {
+                                e.changes.insert((i, j), Some(value.clone()));
+                            }
+                            n += 1;
+                        }
+                    }
+                    let mut msg = tf!("Pegado «{valor}» en {n} celdas (sin guardar todavía).", valor = value.chars().take(40).collect::<String>(), n = n);
+                    if !skipped.is_empty() {
+                        msg.push_str(&tf!(" No se pueden editar: {columnas}.", columnas = skipped.join(", ")));
+                    }
+                    copied = Some(msg);
+                }
+            }
+        }
         let headers = copy_menu.or(if ctrl_c { Some(true) } else { None });
         if let Some((text, msg)) = headers.and_then(|h| selection_tsv(c, h)) {
             ui.ctx().copy_text(text);
@@ -5234,6 +5312,14 @@ impl eframe::App for App {
             }
         }
         crate::estilo::ctrl_mac(ctx, raw);
+        // Pruebas: CONECTOR_PEGAR=texto pega (como Ctrl+V) cuando hay una columna elegida.
+        if let Ok(v) = std::env::var("CONECTOR_PEGAR") {
+            if !self.debug_pasted && self.console.tabs.iter().any(|t| !t.sel.cols.is_empty() && t.edit.is_some()) {
+                self.debug_pasted = true;
+                raw.events.push(eframe::egui::Event::Paste(v));
+                CAPTURE_WAIT.store(20, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let Ok(keys) = std::env::var("CONECTOR_TECLAS") else { return };
         for k in keys.split(',') {
             if let Some((f, "esc")) = k.split_once(':') {
