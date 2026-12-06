@@ -141,13 +141,13 @@ fn gui() -> ExitCode {
         None => v,
     };
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
+        viewport: icon::con_icono(eframe::egui::ViewportBuilder::default()
             .with_active(!testing)
             .with_title("Conector")
             .with_app_id("conector")
             .with_inner_size(saved.as_ref().map_or([1180.0, 820.0], |w| [w.size.0, w.size.1]))
             .with_min_inner_size([760.0, 520.0])
-            .with_icon(std::sync::Arc::new(icon::app_icon())),
+            ),
         ..Default::default()
     };
     let options = eframe::NativeOptions { viewport: viewport_extra(options.viewport), ..options };

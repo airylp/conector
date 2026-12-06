@@ -181,6 +181,8 @@ colocar_app() {
         rm -rf "$ruta"
         mv "$src" "$ruta"
     fi
+    # Fecha nueva: Finder, el Dock y Launchpad vuelven a leer el ícono (si no, a ratos muestran el de la caché o uno genérico).
+    touch "$ruta" "$ruta/Contents/Info.plist" 2>/dev/null || true
     "$LSREGISTER" -f "$ruta" >/dev/null 2>&1 || true
     if [ "$reabrir" = 1 ]; then open "$ruta" || true; fi
 }
