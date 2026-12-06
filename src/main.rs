@@ -408,3 +408,20 @@ pub(crate) fn cli_attempt(b: &mut bridge::Bridge, conn: &store::Conn, pass: &str
         }
     }
 }
+
+#[cfg(test)]
+mod pruebas_mac {
+    /// El Info.plist que arma empaquetar-mac.sh debe ser XML bien formado: uno roto (etiquetas
+    /// sueltas) hacía que macOS no leyera el paquete y mostrara el ícono genérico.
+    #[test]
+    fn info_plist_bien_formado() {
+        let s = include_str!("../empaquetar-mac.sh");
+        let plist = s.split("<<PLIST\n").nth(1).and_then(|r| r.split("\nPLIST").next()).expect("heredoc PLIST");
+        for tag in ["dict", "array", "plist"] {
+            let open = plist.matches(&format!("<{tag}>")).count() + plist.matches(&format!("<{tag} ")).count();
+            let close = plist.matches(&format!("</{tag}>")).count();
+            assert_eq!(open, close, "<{tag}> sin cerrar o </{tag}> suelto en el Info.plist");
+        }
+        assert!(plist.contains("<key>CFBundleIconFile</key><string>conector</string>"));
+    }
+}

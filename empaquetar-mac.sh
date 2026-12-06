@@ -143,8 +143,6 @@ crear() {
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
-        </dict>
-    </array>
 </dict>
 </plist>
 PLIST
