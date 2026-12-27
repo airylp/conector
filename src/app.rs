@@ -723,6 +723,8 @@ pub struct App {
     entries: Vec<Entry>,
     signature: u64,
     last_scan: Instant,
+    /// Última revisión de órdenes de la línea de órdenes (`ordenes`).
+    last_orders: Instant,
     selected: Option<String>,
     form: Option<Form>,
     filter: String,
@@ -837,6 +839,7 @@ impl App {
             key: None,
             entries,
             last_scan: Instant::now(),
+            last_orders: Instant::now() - Duration::from_secs(5),
             selected: None,
             form: None,
             filter: String::new(),
@@ -962,6 +965,35 @@ impl App {
         self.selected = Some(id);
         self.test = TestState::Idle;
         self.confirm_delete = false;
+    }
+
+    /// Ejecuta las órdenes pendientes y avisa de que esta ventana está abierta.
+    fn run_orders(&mut self, ctx: &Context) {
+        let Some(dir) = store::config_dir().map(|c| crate::ordenes::carpeta(&c)) else { return };
+        crate::ordenes::latido(&dir);
+        for orden in crate::ordenes::recoger(&dir) {
+            for (k, v) in orden {
+                match k.as_str() {
+                    // Mostrar una conexión (recién creada o existente): elegirla y abrir sus datos.
+                    "abrir" | "probar" => {
+                        self.reload();
+                        let id = self.entries.iter().find(|e| e.conn.id == v).or_else(|| self.entries.iter().find(|e| store::loose(&e.conn.name) == store::loose(&v) || store::loose(&e.conn.id) == store::loose(&v))).map(|e| e.conn.id.clone());
+                        match id {
+                            Some(id) => {
+                                self.select(id);
+                                self.show_form = true;
+                                if k == "probar" {
+                                    self.test();
+                                }
+                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            }
+                            None => self.avisos.auto(tf!("✖ No hay ninguna conexión «{id}»", id = v)),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn reload(&mut self) {
@@ -2377,7 +2409,12 @@ impl App {
                 self.reload();
             }
         }
-        ctx.request_repaint_after(SCAN_EVERY);
+        // Órdenes de la línea de órdenes (`conector --crear … --abrir`, `--abrir ID`): cada segundo.
+        if self.last_orders.elapsed() >= Duration::from_secs(1) {
+            self.last_orders = Instant::now();
+            self.run_orders(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
         while let Ok(p) = self.dialog.1.try_recv() {
             match p {
                 Picked::ExportPath(f) => {
@@ -5294,6 +5331,9 @@ fn cell_box(ui: &mut Ui, w: f32, h: f32, widget: impl Widget) -> Response {
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::tunnel::close_all();
+        if let Some(c) = store::config_dir() {
+            crate::ordenes::adios(&crate::ordenes::carpeta(&c));
+        }
         if let Some(w) = self.window.as_ref().filter(|_| std::env::var_os("CONECTOR_CAPTURA").is_none() || std::env::var_os("CONECTOR_VENTANA").is_some()) {
             w.save();
         }

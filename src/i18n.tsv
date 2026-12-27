@@ -550,3 +550,4 @@ Sin guardar: clic para seguir editando	Not saved: click to keep editing	Non enre
 Arrastrar: cambiar el ancho · Doble clic: ajustar al contenido	Drag: change the width · Double click: fit to contents	Glisser : changer la largeur · Double clic : ajuster au contenu
 Para pegar en una columna, el resultado debe poder editarse (una tabla con clave).	To paste into a column, the result must be editable (a table with a key).	Pour coller dans une colonne, le résultat doit être modifiable (une table avec une clé).
 Pegado «{valor}» en {n} celdas (sin guardar todavía).	Pasted “{valor}” into {n} cells (not saved yet).	Collé « {valor} » dans {n} cellules (pas encore enregistré).
+✖ No hay ninguna conexión «{id}»	✖ There is no connection “{id}”	✖ Aucune connexion « {id} »

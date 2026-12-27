@@ -876,3 +876,20 @@ mod window_tests {
         assert_eq!(WindowState::parse("posicion=a,b\n"), None);
     }
 }
+
+/// Para buscar por nombre sin importar mayúsculas, espacios, guiones ni acentos.
+pub fn loose(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'á' | 'Á' => 'a',
+            'é' | 'É' => 'e',
+            'í' | 'Í' => 'i',
+            'ó' | 'Ó' => 'o',
+            'ú' | 'Ú' | 'ü' | 'Ü' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            c => c,
+        })
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}

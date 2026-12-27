@@ -36,6 +36,10 @@ portátil** (JRE 21 de Eclipse Temurin en la carpeta de configuración).
     conector                       interfaz
     conector --listar              id, nombre, URL
     conector --probar ID           0 si conecta (para scripts)
+    conector --crear "Ventas" --url jdbc:postgresql://db:5432/ventas --usuario app --clave … --abrir
+                                   crea una conexión; la ventana abierta la muestra
+    conector --ver ID              datos de una conexión (sin la contraseña)
+    conector --abrir ID            la elige y muestra en la ventana abierta
     conector --frase               crea o desbloquea la frase común en este equipo
     conector --clave ID            guarda la contraseña de ID cifrada en el catálogo
     conector --servir [DIR:PUERTO] servicio HTTP+JSON para otros programas

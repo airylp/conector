@@ -18,6 +18,7 @@ mod javas;
 mod macmenu;
 mod kit;
 mod matriz;
+mod ordenes;
 mod proto;
 mod server;
 mod sql;
@@ -53,6 +54,16 @@ Uso:
                              cada Java de DIR/javas/ y cada driver de DIR/drivers/
                              (los de su tipo); deja DIR/informe.html e informe.tsv.
                              Contraseñas: DIR/claves.txt (id=clave) o CONECTOR_CLAVE
+  conector --crear NOMBRE --url URL [--usuario U] [--clave C] [--grupo G]
+                  [--driver CLASE] [--jar RUTA]… [--java RUTA] [--prop k=v]…
+                  [--espera S] [--abrir]
+                             crea una conexión en el catálogo (la ventana abierta la
+                             ve sola; con --abrir la elige y muestra sus datos). La
+                             contraseña también puede ir en CONECTOR_CLAVE y se
+                             guarda solo en este equipo
+  conector --ver ID          datos de una conexión (sin la contraseña)
+  conector --abrir ID        la elige y muestra en la ventana abierta
+                             (o al abrir conector, si está cerrado)
   conector --catalogo        ruta del catálogo
   conector --frase           crea o desbloquea la frase común del catálogo en este
                              equipo (la lee de CONECTOR_FRASE o de la entrada)
@@ -94,6 +105,27 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("--crear") => cli_create(&args[1..]),
+        Some("--ver") => match args.get(1) {
+            Some(id) => cli_show(id),
+            None => {
+                eprintln!("{HELP}");
+                ExitCode::from(2)
+            }
+        },
+        Some("--abrir") => match args.get(1) {
+            Some(id) => match find_conn(id) {
+                Some((_, e)) => cli_open(&e.conn.id, "abrir"),
+                None => {
+                    eprintln!("no hay ninguna conexión «{id}» (mira «conector --listar»)");
+                    ExitCode::from(2)
+                }
+            },
+            None => {
+                eprintln!("{HELP}");
+                ExitCode::from(2)
+            }
+        },
         Some("--catalogo") => {
             println!("{}", store::Settings::load().catalog_dir().display());
             ExitCode::SUCCESS
@@ -424,4 +456,104 @@ mod pruebas_mac {
         }
         assert!(plist.contains("<key>CFBundleIconFile</key><string>conector</string>"));
     }
+}
+
+/// Valor de `--opción valor` (la última vez que aparece).
+fn opt(args: &[String], name: &str) -> Option<String> {
+    args.iter().rposition(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Todos los valores de una opción repetible (`--jar a --jar b`).
+fn opts(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect()
+}
+
+/// Conexión por id o por nombre.
+fn find_conn(id: &str) -> Option<(store::Catalog, store::Entry)> {
+    let s = store::Settings::load();
+    let cat = store::Catalog { dir: s.catalog_dir() };
+    let all = cat.load();
+    let e = all.iter().find(|e| e.conn.id == id).or_else(|| all.iter().find(|e| store::loose(&e.conn.name) == store::loose(id) || store::loose(&e.conn.id) == store::loose(id)))?.clone();
+    Some((cat, e))
+}
+
+/// Deja la orden para la ventana y dice si hay una abierta.
+fn cli_open(id: &str, what: &str) -> ExitCode {
+    let Some(dir) = store::config_dir().map(|c| ordenes::carpeta(&c)) else {
+        eprintln!("sin carpeta de configuración");
+        return ExitCode::FAILURE;
+    };
+    match ordenes::enviar(&dir, &[(what, id)]) {
+        Ok(_) if ordenes::hay_ventana(&dir) => {
+            println!("mostrada en la ventana abierta");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("conector no está abierto: se mostrará al abrirlo");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("no se pudo dejar la orden: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `conector --crear NOMBRE --url URL …`: escribe la conexión en el catálogo.
+fn cli_create(args: &[String]) -> ExitCode {
+    let name = args.first().filter(|n| !n.starts_with("--")).cloned().unwrap_or_default();
+    let Some(url) = opt(args, "--url").filter(|u| !u.trim().is_empty()) else {
+        eprintln!("falta --url\n\n{HELP}");
+        return ExitCode::from(2);
+    };
+    if name.trim().is_empty() {
+        eprintln!("falta el nombre: conector --crear \"Mi base\" --url …\n\n{HELP}");
+        return ExitCode::from(2);
+    }
+    let s = store::Settings::load();
+    let cat = store::Catalog { dir: s.catalog_dir() };
+    if cat.load().iter().any(|e| e.conn.name.eq_ignore_ascii_case(name.trim())) {
+        eprintln!("ya hay una conexión «{}»; elige otro nombre", name.trim());
+        return ExitCode::from(2);
+    }
+    let mut c = store::Conn { name: name.trim().to_string(), url: url.trim().to_string(), ..store::Conn::new() };
+    c.user = opt(args, "--usuario").unwrap_or_default();
+    c.group = opt(args, "--grupo").unwrap_or_default();
+    c.driver = opt(args, "--driver").unwrap_or_default();
+    c.java = opt(args, "--java").unwrap_or_default();
+    c.jars = opts(args, "--jar");
+    c.props = opts(args, "--prop").iter().filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    if let Some(t) = opt(args, "--espera").and_then(|t| t.parse().ok()) {
+        c.timeout = t;
+    }
+    c.id = cat.free_id(&c.name);
+    if let Err(e) = cat.save(&c, None) {
+        eprintln!("no se pudo guardar: {e:?}");
+        return ExitCode::FAILURE;
+    }
+    let pass = opt(args, "--clave").or_else(|| std::env::var("CONECTOR_CLAVE").ok()).filter(|p| !p.is_empty());
+    if let Some(p) = pass {
+        let mut sec = store::Secrets::load();
+        if let Err(e) = sec.set(store::Secrets::key(&cat.dir, &c.id), Some(p)) {
+            eprintln!("aviso: no se pudo guardar la contraseña: {e}");
+        }
+    }
+    println!("creada\t{}\t{}", c.id, cat.path_of(&c.id).display());
+    if args.iter().any(|a| a == "--abrir") {
+        return cli_open(&c.id, "abrir");
+    }
+    ExitCode::SUCCESS
+}
+
+/// `conector --ver ID`: la conexión en su formato de archivo (la contraseña no sale).
+fn cli_show(id: &str) -> ExitCode {
+    let Some((cat, e)) = find_conn(id) else {
+        eprintln!("no hay ninguna conexión «{id}»");
+        return ExitCode::from(2);
+    };
+    print!("{}", e.conn.to_text());
+    let local = store::Secrets::load().get(&store::Secrets::key(&cat.dir, &e.conn.id)).is_some();
+    println!("# contraseña: {}", if local { "guardada en este equipo" } else if e.conn.secret.is_empty() { "no guardada" } else { "compartida (cifrada)" });
+    println!("# archivo: {}", cat.path_of(&e.conn.id).display());
+    ExitCode::SUCCESS
 }
