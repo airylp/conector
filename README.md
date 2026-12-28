@@ -40,6 +40,10 @@ portátil** (JRE 21 de Eclipse Temurin en la carpeta de configuración).
                                    crea una conexión; la ventana abierta la muestra
     conector --ver ID              datos de una conexión (sin la contraseña)
     conector --abrir ID            la elige y muestra en la ventana abierta
+
+Guía completa de la línea de órdenes, con el formato de los archivos y una guía para agentes:
+[docs/LINEA-DE-ORDENES.md](docs/LINEA-DE-ORDENES.md).
+
     conector --frase               crea o desbloquea la frase común en este equipo
     conector --clave ID            guarda la contraseña de ID cifrada en el catálogo
     conector --servir [DIR:PUERTO] servicio HTTP+JSON para otros programas

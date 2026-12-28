@@ -43,6 +43,7 @@ const HELP: &str = "conector: prueba conexiones JDBC.
 
 Uso:
   conector                   abre la interfaz
+  conector --ayuda           esta ayuda
   conector --listar          conexiones del catálogo (id, nombre, URL)
   conector --probar ID [--ajustar [--guardar]]
                              prueba una conexión (sale con 0 si conecta); con
@@ -74,13 +75,19 @@ Uso:
                              el de Ajustes, 0.0.0.0:7470); muestra token y huella
 
 Variables: CONECTOR_CATALOGO (otra carpeta de catálogo), CONECTOR_CLAVE
-(contraseña para --probar si no está recordada), JAVA_HOME.";
+(contraseña para --probar si no está recordada), JAVA_HOME.
+Salida: 0 bien, 1 error, 2 uso incorrecto. Guía completa (también para agentes):
+https://github.com/airylp/conector/blob/main/docs/LINEA-DE-ORDENES.md";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => gui(),
         // Para los instaladores: PNG del ícono (macOS/Linux) y .ico (Windows).
+        Some("--ayuda" | "--help" | "-h") => {
+            println!("{HELP}");
+            ExitCode::SUCCESS
+        }
         Some("--iconset") => {
             let dir = std::path::PathBuf::from(args.get(1).map_or("conector.iconset", String::as_str));
             match icon::write_iconset(&dir) {
